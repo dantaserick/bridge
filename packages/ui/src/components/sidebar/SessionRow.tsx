@@ -1,6 +1,7 @@
 import type { Session } from '@bridge/shared';
 import { useT } from '../../i18n.js';
 import {
+  agentOf,
   scopeBlockBadge,
   serverLimitBadge,
   sessionDetail,
@@ -9,6 +10,7 @@ import {
   sessionRowTitle,
 } from '../../sidebarModel.js';
 import { CloseIcon } from '../icons.js';
+import { AgentMark } from './AgentMark.js';
 import { StateRing } from './StateRing.js';
 
 interface Props {
@@ -54,6 +56,8 @@ export function SessionRow({
   // passa a dizer `claude` e o `kind` continua `'shell'`, então este tooltip é
   // o único lugar da tela onde essa diferença está escrita.
   const hostedTitle = sessionRowTitle(session, lang);
+  // Quem é o agente, antes do anel; shell puro fica sem marca.
+  const mark = agentOf(session);
   // Dor verificada #1 — o selo laranja do limite do SERVIDOR. Ele acompanha o
   // anel (que já é laranja nesse estado) porque o anel sozinho não diz de QUAL
   // limite se trata, e é justamente essa confusão que a dor descreve.
@@ -72,7 +76,7 @@ export function SessionRow({
         tabIndex={0}
         // O anel e a faixa azul da linha focada não existem pra quem não vê a
         // tela: o estado e o "em foco" entram no rótulo.
-        aria-label={sessionRowLabel({ label, state: session.state, detail, focused }, lang)}
+        aria-label={sessionRowLabel({ label, state: session.state, detail, focused, agent: mark }, lang)}
         aria-current={focused ? 'true' : undefined}
         data-sidebar-row="session"
         data-hosted={session.hosted ? 'true' : undefined}
@@ -85,6 +89,7 @@ export function SessionRow({
           }
         }}
       >
+        <AgentMark agent={mark} />
         <StateRing state={session.state} />
         <span className="session-label">{label}</span>
         {limited && (

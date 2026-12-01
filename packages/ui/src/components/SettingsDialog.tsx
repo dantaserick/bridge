@@ -70,6 +70,8 @@ interface Props {
    * errado ao LER o arquivo. Vazio contra um core velho, que não manda o campo.
    */
   keybindingProblems?: readonly KeybindingProblem[];
+  /** Versão do core em pé (do `hello`); ausente antes dele. Seção **Sistema**. */
+  version?: string;
   onClose: () => void;
   /** Config inteira que o `PATCH` devolveu — o App guarda no estado. */
   onSaved: (config: BridgeConfig) => void;
@@ -90,7 +92,7 @@ interface Props {
  * O erro do core (400 `invalid-config`) aparece numa faixa dentro do diálogo,
  * não no rodapé do app: quem errou o valor está olhando pra cá.
  */
-export function SettingsDialog({ config, scanning, keybindings, keybindingProblems, onClose, onSaved }: Props): JSX.Element {
+export function SettingsDialog({ config, scanning, keybindings, keybindingProblems, version, onClose, onSaved }: Props): JSX.Element {
   const { t, lang } = useT();
   const [section, setSection] = useState<SettingsSectionId>('terminal');
   const [error, setError] = useState<string | undefined>();
@@ -831,6 +833,11 @@ export function SettingsDialog({ config, scanning, keybindings, keybindingProble
                   {t('settings.sistema.nota.parte1')} <strong>{t('settings.sistema.mostrar')}</strong>{' '}
                   {t('settings.sistema.nota.parte2')}
                 </p>
+                {version && (
+                  <p className="settings-note dim" id="settings-version">
+                    {t('settings.sistema.versao', { versao: version })}
+                  </p>
+                )}
               </>
             )}
 

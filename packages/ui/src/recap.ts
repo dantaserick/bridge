@@ -8,26 +8,28 @@
  * frase que faz sentido pro agente novo ler.
  */
 import { DEFAULT_STORED_CONFIG } from '@bridge/shared';
-import type { BridgeConfig, Language, Session } from '@bridge/shared';
+import type { AgentId, BridgeConfig, Language, Session } from '@bridge/shared';
 import { tUi } from './i18n.js';
+import { agentDisplayName } from './restore.js';
 
 /**
  * O que a faixa diz. Uma frase, sem jargão: o dono acabou de perder contexto.
  *
  * É FUNÇÃO, e não constante, pela mesma razão que matou as `ENVIRONMENT_*` na
  * Task 1: constante é avaliada uma vez, na importação, e a troca de idioma é
- * ao vivo.
+ * ao vivo. O `agent` é o da sessão: a faixa aparece também no
+ * Antigravity, e "o Claude abriu uma sessão nova" ali era mentira.
  */
-export function recapBannerText(lang: Language): string {
-  return tUi(lang, 'recap.faixa');
+export function recapBannerText(lang: Language, agent: AgentId): string {
+  return tUi(lang, 'recap.faixa', { agente: agentDisplayName(lang, agent) });
 }
 
 export function recapActionLabel(lang: Language): string {
   return tUi(lang, 'recap.reabrir');
 }
 
-export function recapActionTitle(lang: Language): string {
-  return tUi(lang, 'recap.reabrir.titulo');
+export function recapActionTitle(lang: Language, agent: AgentId): string {
+  return tUi(lang, 'recap.reabrir.titulo', { agente: agentDisplayName(lang, agent) });
 }
 
 export function recapDismissLabel(lang: Language): string {
@@ -124,6 +126,6 @@ export function recapFailureMessage(err: unknown, lang: Language): string {
 }
 
 /** A linha de status do caminho feliz. */
-export function recapSentMessage(chars: number, lang: Language): string {
-  return tUi(lang, 'recap.enviado', { n: chars });
+export function recapSentMessage(chars: number, lang: Language, agent: AgentId): string {
+  return tUi(lang, 'recap.enviado', { agente: agentDisplayName(lang, agent), n: chars });
 }

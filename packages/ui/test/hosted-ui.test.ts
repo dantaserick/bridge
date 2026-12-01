@@ -72,6 +72,12 @@ describe('sessionLabel — as três situações', () => {
     expect(sessionLabel(session({ kind: 'agent', agent: 'claude' }), PT)).toBe('claude');
   });
 
+  it('o assunto da conversa ganha do nome do agente, mas nunca num shell puro', () => {
+    expect(sessionLabel(session({ kind: 'agent', agent: 'claude', title: 'Revisão do parser' }), PT)).toBe('Revisão do parser');
+    expect(sessionLabel({ ...hosted(), title: 'Revisão do parser' }, PT)).toBe('Revisão do parser');
+    expect(sessionLabel(session({ title: 'C:\\pwsh.exe' }), PT)).toBe('shell');
+  });
+
   it('sessão de agente sem `agent` gravado não vira "shell"', () => {
     expect(sessionLabel(session({ kind: 'agent' }), PT)).toBe('agente');
   });
@@ -122,7 +128,12 @@ describe('sessionDetail — o "no shell"', () => {
 describe('sessionRowTitle — o tooltip da linha hospedeira', () => {
   it('a hospedeira explica por que uma linha de shell diz "claude"', () => {
     expect(sessionRowTitle(hosted(), PT)).toBe('Claude Code aberto dentro deste shell');
-    expect(sessionRowTitle(hosted(), PT)).toBe(hostedRowTitle(PT));
+    expect(sessionRowTitle(hosted(), PT)).toBe(hostedRowTitle(PT, 'claude'));
+  });
+
+  it('hospedeira do Antigravity diz Antigravity, não Claude Code', () => {
+    const title = sessionRowTitle(hosted({ hosted: { agent: 'antigravity', since: 5000 } }), PT);
+    expect(title).toBe('Antigravity aberto dentro deste shell');
   });
 
   it('shell puro e agente não têm tooltip', () => {

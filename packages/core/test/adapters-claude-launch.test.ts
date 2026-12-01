@@ -5,6 +5,7 @@ import {
   buildClaudeSettings,
   claudeAdapter,
   hookCommand,
+  pickClaudeBin,
   resolveClaudeBin,
 } from '../src/adapters/claude.js';
 import type { LaunchCtx } from '../src/adapters/types.js';
@@ -98,8 +99,30 @@ describe('claudeAdapter.launch', () => {
 });
 
 describe('resolveClaudeBin', () => {
-  it('resolve para um .cmd nesta máquina (claude instalado)', () => {
-    expect(resolveClaudeBin().toLowerCase().endsWith('.cmd')).toBe(true);
+  it('resolve para um caminho absoluto .cmd ou .exe nesta máquina (claude instalado)', () => {
+    // O literal `claude.cmd` do fallback também termina em .cmd — a versão
+    // anterior deste teste passava sem claude nenhum. Absoluto é o que prova.
+    expect(resolveClaudeBin()).toMatch(/^[A-Za-z]:\\.*\.(cmd|exe)$/i);
+  });
+});
+
+describe('pickClaudeBin', () => {
+  it('npm: pula o shim POSIX sem extensão e pega o .cmd', () => {
+    expect(pickClaudeBin('C:\\Users\\x\\AppData\\Roaming\\npm\\claude\r\nC:\\Users\\x\\AppData\\Roaming\\npm\\claude.cmd\r\n')).toBe(
+      'C:\\Users\\x\\AppData\\Roaming\\npm\\claude.cmd',
+    );
+  });
+
+  it('instalador nativo: aceita o claude.exe (antes caía no literal e o cmd.exe não achava)', () => {
+    expect(pickClaudeBin('C:\\Users\\x\\.local\\bin\\claude.exe\r\n')).toBe('C:\\Users\\x\\.local\\bin\\claude.exe');
+  });
+
+  it('os dois instalados: ordem do PATH, como o shell do dono faria', () => {
+    expect(pickClaudeBin('C:\\a\\claude.exe\r\nC:\\b\\claude.cmd\r\n')).toBe('C:\\a\\claude.exe');
+  });
+
+  it('nada: literal relativo, que hostedTargetFrom() lê como "sem claude"', () => {
+    expect(pickClaudeBin('')).toBe('claude.cmd');
   });
 });
 

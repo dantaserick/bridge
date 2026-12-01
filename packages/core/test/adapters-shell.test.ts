@@ -159,8 +159,8 @@ describe('findOnPath / availableOnPath (adapters/which.ts)', () => {
 });
 
 describe('adapters()', () => {
-  it('tem as três chaves', () => {
+  it('tem as quatro chaves', () => {
     const all = adapters();
-    expect(Object.keys(all).sort()).toEqual(['claude', 'codex', 'gemini']);
+    expect(Object.keys(all).sort()).toEqual(['antigravity', 'claude', 'codex', 'gemini']);
   });
 });

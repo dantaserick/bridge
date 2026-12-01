@@ -2,6 +2,7 @@ import type { EnvironmentInfo, Session, Workspace } from '@bridge/shared';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useT } from '../i18n.js';
 import {
+  LOOSE_GROUP_ID,
   applyGroupPrefs,
   collapsedGroupState,
   groupWorkspaces,
@@ -10,7 +11,7 @@ import {
   nextRowIndex,
   unreadBellLabel,
 } from '../sidebarModel.js';
-import { usageLimitBadge } from '../usageModel.js';
+import { displayText, limitsFor, sidebarAgyWindows, usageLimitBadge } from '../usageModel.js';
 import { toggleCollapsed, toggleCollapsedWorkspace, togglePinned, workspaceCollapsed } from '../sidebarPrefs.js';
 import type { GroupPrefs } from '../sidebarPrefs.js';
 import type { UiState } from '../state.js';
@@ -210,6 +211,14 @@ export function Sidebar({
   }, []);
   // Depende do `now` do tick: a frase de reset envelhece junto com as barras.
   const usageBadge = usageLimitBadge(state.usageLimits, lang, now);
+  // A faixa do Antigravity mostra o grupo de cota do modelo em
+  // uso: o da sessão `agy` focada, senão o de qualquer sessão `agy` com modelo
+  // conhecido; sem nenhuma, `sidebarAgyWindows` cai no grupo mais consumido.
+  const agySessions = sessions.filter((s) => s.agent === 'antigravity' && s.quota?.model);
+  const agyModel = (agySessions.find((s) => s.id === state.focusedSessionId) ?? agySessions[0])?.quota?.model;
+  const agyWindows = sidebarAgyWindows(state.usageLimits, agyModel, now);
+  const agyGroup = agyWindows[0]?.group;
+  const agyTitle = agyGroup ? `${t('uso.agente.antigravity')} · ${displayText(agyGroup, 60)}` : t('uso.agente.antigravity');
   // Fila vazia depois de um lançamento que falhou: o recado não tem mais onde
   // morar (a linha da fila sumiu), então vira faixa. Ver `launcherErrorLine`.
   const queueError = launcherErrorLine(state.launcher, now, lang);
@@ -313,7 +322,9 @@ export function Sidebar({
         ADR-012 — os limites da CONTA, uma vez só, entre o cabeçalho e os
         grupos. Lista vazia (conta de API key) não desenha nada.
       */}
-      <SidebarLimits limits={state.usageLimits} now={now} />
+      <SidebarLimits agent="claude" limits={limitsFor(state.usageLimits, 'claude')} now={now} />
+      {/* A do Antigravity, embaixo da do Claude e só quando há janela dele. */}
+      <SidebarLimits agent="antigravity" limits={agyWindows} now={now} title={agyTitle} />
 
       {/*
         Dor verificada #1 — os dois avisos que a pessoa precisa saber
@@ -345,26 +356,33 @@ export function Sidebar({
       <div className="sidebar-body" onKeyDown={onRowsKeyDown}>
         {groups.length === 0 && <div className="sidebar-empty dim">{t('sidebar.vazio')}</div>}
         {groups.map((group) => (
-          <div className="repo-group" key={group.id}>
-            <GroupHeader
-              name={group.name}
-              count={group.workspaces.length}
-              collapsed={group.collapsed}
-              pinned={group.pinned}
-              ringState={group.collapsed ? collapsedGroupState(group, sessions) : undefined}
-              onToggleCollapsed={() => onGroupPrefs(toggleCollapsed(groupPrefs, group.id))}
-              // Roteia pela AÇÃO, não pelo fato de o menu ter sido usado: hoje
-              // as duas entradas alternam a mesma preferência, mas tratar
-              // "desafixar" como "alterna" só funciona enquanto o menu tiver
-              // uma entrada por estado — a primeira entrada nova (esconder,
-              // renomear) viraria um "fixar" silencioso.
-              onMenuAction={(action) => {
-                if (action !== 'pin' && action !== 'unpin') return;
-                if ((action === 'pin') === group.pinned) return;
-                onGroupPrefs(togglePinned(groupPrefs, group.id));
-              }}
-            />
-            {!group.collapsed &&
+          <div className={group.id === LOOSE_GROUP_ID ? 'repo-group loose' : 'repo-group'} key={group.id}>
+            {/*
+              0.18.3 — "Sem repositório" não ganha cabeçalho: o dono achou o
+              rótulo ruim em cima de pasta solta. As linhas ficam soltas no fim
+              da lista, sempre abertas (sem cabeçalho não há onde recolher).
+            */}
+            {group.id !== LOOSE_GROUP_ID && (
+              <GroupHeader
+                name={group.name}
+                count={group.workspaces.length}
+                collapsed={group.collapsed}
+                pinned={group.pinned}
+                ringState={group.collapsed ? collapsedGroupState(group, sessions) : undefined}
+                onToggleCollapsed={() => onGroupPrefs(toggleCollapsed(groupPrefs, group.id))}
+                // Roteia pela AÇÃO, não pelo fato de o menu ter sido usado: hoje
+                // as duas entradas alternam a mesma preferência, mas tratar
+                // "desafixar" como "alterna" só funciona enquanto o menu tiver
+                // uma entrada por estado — a primeira entrada nova (esconder,
+                // renomear) viraria um "fixar" silencioso.
+                onMenuAction={(action) => {
+                  if (action !== 'pin' && action !== 'unpin') return;
+                  if ((action === 'pin') === group.pinned) return;
+                  onGroupPrefs(togglePinned(groupPrefs, group.id));
+                }}
+              />
+            )}
+            {(group.id === LOOSE_GROUP_ID || !group.collapsed) &&
               group.workspaces.map((workspace) => (
                 <WorkspaceRow
                   key={workspace.id}

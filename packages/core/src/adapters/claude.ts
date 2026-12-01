@@ -8,6 +8,8 @@ import type { EnvContext } from '../environments.js';
 import type { StateChange } from '../sessions.js';
 import { shQuote } from '../environments.js';
 import { asBoolean, asRecord, asString } from './payload.js';
+import { ensureBridgePeerSkills } from './peerSkill.js';
+import { keepsQuestion, questionFromClaude } from '../question.js';
 import { baseEnv, wslArgs } from './shell.js';
 import type { AgentAdapter, HookOutcome, LaunchCtx, LaunchSpec, StatusLineResult } from './types.js';
 
@@ -27,7 +29,7 @@ export const CLAUDE_TOOL_EVENTS = ['PreToolUse', 'PostToolUse'] as const;
 // .cmd files (like the npm-installed claude.cmd) cannot be exec'd directly via
 // CreateProcess on Windows — they need cmd.exe to interpret them. The PTY layer
 // checks this flag and spawns claude through `cmd.exe /c` when resolveClaudeBin()
-// returns a .cmd path.
+// returns a .cmd path; the native installer's claude.exe is exec'd directly.
 export const CLAUDE_NEEDS_SHELL = true;
 
 /**
@@ -104,24 +106,34 @@ export function resetClaudeBinCache(): void {
   cachedClaudeBin = undefined;
 }
 
+/**
+ * Escolhe o binário na saída do `where.exe`, na ordem do PATH. O npm instala
+ * `claude.cmd` (mais um shim POSIX sem extensão, que o CreateProcess não roda —
+ * daí o filtro); o instalador nativo instala `claude.exe` em `~/.local/bin`.
+ * Sem nenhum dos dois, o literal `claude.cmd` — relativo, e é assim que o
+ * `hostedTargetFrom()` reconhece "não tem claude".
+ */
+export function pickClaudeBin(whereOut: string): string {
+  const lines = whereOut
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  return lines.find((l) => /\.(cmd|exe)$/i.test(l)) ?? 'claude.cmd';
+}
+
 function resolveClaudeBinUncached(): string {
   try {
-    const out = execFileSync('where.exe', ['claude'], { timeout: 3000, encoding: 'utf8', windowsHide: true });
-    const lines = out
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const cmd = lines.find((l) => l.toLowerCase().endsWith('.cmd'));
-    if (cmd) return cmd;
+    return pickClaudeBin(execFileSync('where.exe', ['claude'], { timeout: 3000, encoding: 'utf8', windowsHide: true }));
   } catch {
-    // where.exe não achou nada ou falhou — cai no fallback abaixo.
+    // where.exe não achou nada ou falhou — mesmo fallback do pickClaudeBin.
+    return 'claude.cmd';
   }
-  return 'claude.cmd';
 }
 
 const FILE_ARG_TOOLS = new Set(['Read', 'Edit', 'Write', 'NotebookEdit', 'MultiEdit']);
 
-function basename(p: string): string {
+/** Exportados com o `toolDetail` porque o adaptador do Antigravity resume as ferramentas dele do mesmo jeito. */
+export function basename(p: string): string {
   const parts = p.split(/[\\/]/).filter(Boolean);
   return parts.length > 0 ? parts[parts.length - 1]! : p;
 }
@@ -142,14 +154,26 @@ function truncate(s: string, max: number): string {
 const TOOL_DETAIL_MAX = 120;
 
 /**
- * O `detail` de uma linha de sessão a partir de um evento de ferramenta.
+ * `"<ferramenta> · <argumento>"` (ou só a ferramenta) pronto pra tela: junta
+ * espaço, corta o argumento em 40 e passa tudo por `sanitizeDisplay`.
  *
  * Sai por `sanitizeDisplay` porque este texto é ATACÁVEL e vai parar em
- * terminal: o `tool_input` é escolhido pelo modelo (e, por tabela, por qualquer
+ * terminal: o argumento é escolhido pelo modelo (e, por tabela, por qualquer
  * conteúdo que ele esteja lendo), e o `bridge list` imprime o `detail` cru no
  * console do dono. O `collapseWhitespace` daqui só junta espaço — um `ESC]0;…`
  * ou um BEL atravessava inteiro e viraria sequência de controle na tela.
+ *
+ * Mora aqui e é exportado porque os dois `summarize*` (Claude e Antigravity)
+ * diferem só em QUAL campo do payload vira argumento; a parte de segurança tem
+ * que ser uma só.
  */
+export function toolDetail(tool: string, arg: string | undefined): string {
+  const cleaned = arg ? collapseWhitespace(arg) : '';
+  const detail = cleaned ? `${tool} · ${truncate(cleaned, 40)}` : tool;
+  return sanitizeDisplay(detail, TOOL_DETAIL_MAX);
+}
+
+/** O `detail` de uma linha de sessão a partir de um evento de ferramenta (ver `toolDetail`). */
 export function summarizeTool(tool: string, input: unknown): string {
   const obj = asRecord(input);
   let arg: string | undefined;
@@ -159,9 +183,7 @@ export function summarizeTool(tool: string, input: unknown): string {
     const filePath = asString(obj.file_path);
     arg = filePath ? basename(filePath) : undefined;
   }
-  const cleaned = arg ? collapseWhitespace(arg) : '';
-  const detail = cleaned ? `${tool} · ${truncate(cleaned, 40)}` : tool;
-  return sanitizeDisplay(detail, TOOL_DETAIL_MAX);
+  return toolDetail(tool, arg);
 }
 
 export function isHumanWait(payload: { message?: unknown; notification_type?: unknown }): boolean {
@@ -247,6 +269,14 @@ function subagentReset(session: Session): Pick<StateChange, 'subagents' | 'await
   return out;
 }
 
+/**
+ * A sessão já espera o dono num diálogo que NÃO é o do `AskUserQuestion`:
+ * a permissão que um subagente pediu antes da pergunta.
+ */
+function foreignDialogOpen(session: Session): boolean {
+  return session.state === 'needs-input' && session.tool !== 'AskUserQuestion';
+}
+
 function onHookImpl(event: string, payload: unknown, session: Session, lang: Language): HookOutcome {
   const p = asRecord(payload);
   const liveSubagents = session.subagents ?? 0;
@@ -286,23 +316,61 @@ function onHookImpl(event: string, payload: unknown, session: Session, lang: Lan
       if (!toolName) {
         return { change: { state: 'running', tool: null, detail: detailThinking(lang) }, reply: {} };
       }
+      // 0.22.0 — a pergunta de múltipla escolha. A sessão já espera o dono
+      // aqui (e não só no `PermissionRequest` que vem logo depois). Sem
+      // notificação: quem avisa é o `PermissionRequest`, senão seriam dois toasts.
+      if (toolName === 'AskUserQuestion') {
+        // Outro diálogo (a permissão de um subagente) já está na
+        // tela e a pergunta entra na fila atrás dele. A pergunta agora diria
+        // que a tela é a da escolha: nada muda, nem o `tool` — é ele que faz o
+        // `PermissionRequest` desta pergunta também não abri-la.
+        if (foreignDialogOpen(session)) return { reply: {} };
+        const question = questionFromClaude(p.tool_input, Date.now());
+        return {
+          change: { state: 'needs-input', tool: toolName, detail: detailWaiting(lang) },
+          ...(question ? { question } : {}),
+          reply: {},
+        };
+      }
       return {
         change: { state: 'running', tool: toolName, detail: summarizeTool(toolName, p.tool_input) },
         reply: {},
       };
     }
     case 'PostToolUse':
+      // A ferramenta de OUTRO pedido não fecha a pergunta aberta (ver `keepsQuestion`).
+      if (keepsQuestion(session.question, asString(p.tool_name))) return { reply: {} };
       return { change: { state: 'running', tool: null, detail: detailThinking(lang) }, reply: {} };
     case 'PermissionRequest': {
       const toolName = asString(p.tool_name);
+      // O `PermissionRequest` repete o `tool_input` do `PreToolUse`.
+      // Ler dos dois cobre o que chegar primeiro com `questions`; a mesma
+      // pergunta de novo não troca o `id` (`Sessions.setQuestion`).
+      // Com outro diálogo na frente a pergunta não abre; e
+      // o pedido de OUTRA ferramenta (ou sem nome) por cima de uma pergunta
+      // aberta a apaga — o TUI agora mostra esse diálogo, não o da pergunta.
+      let question: HookOutcome['question'];
+      if (toolName === 'AskUserQuestion') {
+        question = foreignDialogOpen(session) ? undefined : questionFromClaude(p.tool_input, Date.now());
+      } else if (session.question) {
+        question = null;
+      }
       // O `summarizeTool` já passou pelo `sanitizeDisplay` — ele é que vira o
       // `{detalhe}` do catálogo, e o nome da ferramenta (`Bash`) não se traduz.
       const text = toolName
         ? t(lang, 'core.notificacao.permissao', { detalhe: summarizeTool(toolName, p.tool_input) })
         : t(lang, 'core.notificacao.permissaoSolicitada');
+      // O diálogo de OUTRA ferramenta marca o `tool`, e é isso que
+      // faz um `PermissionRequest` de AskUserQuestion que chegue DEPOIS dele
+      // (hooks de processos diferentes, sem ordem garantida) não abrir a pergunta.
+      // Sem nome e com pergunta aberta, a marca é genérica: só
+      // precisa NÃO ser `AskUserQuestion`.
+      const foreignTool = toolName ?? (session.question ? 'unknown' : undefined);
+      const tool = foreignTool && foreignTool !== 'AskUserQuestion' ? { tool: foreignTool } : {};
       return {
-        change: { state: 'needs-input', detail: detailWaiting(lang) },
+        change: { state: 'needs-input', detail: detailWaiting(lang), ...tool },
         notification: { kind: 'needs-input', text },
+        ...(question !== undefined ? { question } : {}),
         reply: {},
       };
     }
@@ -323,6 +391,11 @@ function onHookImpl(event: string, payload: unknown, session: Session, lang: Lan
           reply: {},
         };
       }
+      // `idle_prompt`: o agente avisa que está ocioso ESPERANDO o dono — o
+      // mesmo prompt do turno que acabou. Com pergunta aberta, o ocioso É a
+      // pergunta esperando: virar `idle` apagaria o "aguardando você" com o
+      // TUI ainda na tela da escolha.
+      if (session.question) return { reply: {} };
       return { change: { state: 'idle' }, reply: {} };
     }
     case 'Stop': {
@@ -373,7 +446,8 @@ function onHookImpl(event: string, payload: unknown, session: Session, lang: Lan
 // DEP0190 warning and un-escaped argument concatenation) by trying a plain
 // execFile first and falling back to `cmd.exe /c <bin> <args>` — which passes
 // args as a real argv array, not a shell string — when that fails.
-function execFileVersion(bin: string, timeoutMs: number): Promise<{ ok: boolean; version?: string; reason?: string }> {
+// Exportados: o `available()` do Antigravity faz o mesmo caminho com o `agy`.
+export function execFileVersion(bin: string, timeoutMs: number): Promise<{ ok: boolean; version?: string; reason?: string }> {
   return new Promise((resolve) => {
     try {
       execFile(bin, ['--version'], { windowsHide: true, timeout: timeoutMs }, (err, stdout) => {
@@ -389,7 +463,7 @@ function execFileVersion(bin: string, timeoutMs: number): Promise<{ ok: boolean;
   });
 }
 
-function cmdExeVersion(bin: string, timeoutMs: number): Promise<{ ok: boolean; version?: string; reason?: string }> {
+export function cmdExeVersion(bin: string, timeoutMs: number): Promise<{ ok: boolean; version?: string; reason?: string }> {
   return new Promise((resolve) => {
     let child;
     try {
@@ -424,6 +498,9 @@ export const claudeAdapter: AgentAdapter = {
   },
 
   launch(ctx: LaunchCtx): LaunchSpec {
+    // A skill `bridge-peer-review` (pedir revisão ao Antigravity): conveniência
+    // que nunca lança — um disco cheio não pode impedir o Claude de subir.
+    ensureBridgePeerSkills();
     const settingsPath = join(ctx.sessionDir, 'settings.json');
     const wsl = ctx.environment?.kind === 'wsl' ? ctx.environment : undefined;
     // O arquivo é escrito pelo core, que roda no Windows: o caminho de ESCRITA
@@ -459,6 +536,8 @@ export const claudeAdapter: AgentAdapter = {
   onHook(event: string, payload: unknown, session: Session, lang: Language): HookOutcome {
     return onHookImpl(event, payload, session, lang);
   },
+
+  // Só pergunta de escolha: um `kind` que este adaptador não sabe responder é 422.
 
   /**
    * A statusline é do BRIDGE (ADR-012): ele monta a linha a partir do payload

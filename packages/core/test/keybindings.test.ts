@@ -44,7 +44,7 @@ describe('loadKeybindings', () => {
 
     expect(keys['pane.splitV']).toBe('Ctrl+Alt+D');
     expect(keys['pane.splitH']).toBe(DEFAULT_KEYBINDINGS['pane.splitH']);
-    expect(Object.keys(keys)).toHaveLength(19);
+    expect(Object.keys(keys)).toHaveLength(20);
   });
 
   it('chave desconhecida é ignorada com warn', () => {
@@ -54,7 +54,7 @@ describe('loadKeybindings', () => {
     const keys = loadKeybindings(profile, fakeLog(warns));
 
     expect(keys['tab.new']).toBe('F2');
-    expect(Object.keys(keys)).toHaveLength(19);
+    expect(Object.keys(keys)).toHaveLength(20);
     expect(keys as Record<string, string>).not.toHaveProperty('pane.teleport');
     expect(warns).toHaveLength(1);
     expect(warns[0]?.msg).toContain('desconhecida');
@@ -113,7 +113,7 @@ describe('loadKeybindings', () => {
 
     // A tabela em si é a mesma dos dois lados: `loadKeybindings` só tira o campo.
     expect(loadKeybindings(profile)).toEqual(DEFAULT_KEYBINDINGS);
-    expect(Object.keys(loadKeybindings(profile))).toHaveLength(19);
+    expect(Object.keys(loadKeybindings(profile))).toHaveLength(20);
   });
 
   it('não muda os defaults do módulo (cópia, não referência)', () => {

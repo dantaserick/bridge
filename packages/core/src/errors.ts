@@ -229,3 +229,41 @@ export class KillFailedError extends Error implements Translatable {
     this.name = 'KillFailedError';
   }
 }
+
+/**
+ * Pedido de roteiro numa sessão que já está rodando um (o `bridge ask` manda o
+ * pedido como roteiro de um passo). Vira 409: o pedido está bem formado, e
+ * quem decide qual roteiro vale é o dono (ele cancela o de lá e manda este de
+ * novo). Dois roteiros na
+ * mesma sessão digitariam por cima um do outro no MESMO terminal.
+ */
+const SCRIPT_RUNNING: I18nMessage = { key: 'core.erro.roteiroEmCurso' };
+
+export class ScriptRunningError extends Error implements Translatable {
+  readonly code = 'script-running';
+  readonly i18n = SCRIPT_RUNNING;
+  constructor(readonly sessionId: string) {
+    super(ptBRMessage(SCRIPT_RUNNING));
+    this.name = 'ScriptRunningError';
+  }
+}
+
+/**
+ * Roteiro pedido numa sessão que não tem agente nenhum — um shell puro. Vira
+ * 422: um roteiro é uma conversa com um agente (ele espera o `done` de cada
+ * passo), e num shell não existe quem responda isso; os prompts virariam
+ * comandos digitados no terminal e o primeiro `waitFor` esperaria pra sempre.
+ *
+ * Shell HOSPEDEIRO (`session.hosted`) NÃO cai aqui: tem um Claude
+ * Code lá dentro mandando hook, que é exatamente o que o roteiro precisa.
+ */
+const NOT_AN_AGENT: I18nMessage = { key: 'core.erro.roteiroNaoAgente' };
+
+export class NotAgentSessionError extends Error implements Translatable {
+  readonly code = 'not-an-agent';
+  readonly i18n = NOT_AN_AGENT;
+  constructor(readonly sessionId: string) {
+    super(ptBRMessage(NOT_AN_AGENT));
+    this.name = 'NotAgentSessionError';
+  }
+}

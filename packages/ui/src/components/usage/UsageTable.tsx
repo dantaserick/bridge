@@ -16,7 +16,7 @@ import type { TableModel, TableRowModel } from '../../usageModel.js';
  * `colgroup` passa a casar as larguras por posição errada, e a largura da barra
  * ia parar na coluna "Msg".
  */
-type ColumnId = 'share' | 'msg' | 'tok' | 'cost';
+type ColumnId = 'quota' | 'share' | 'msg' | 'tok' | 'cost';
 
 interface Column {
   id: ColumnId;
@@ -31,7 +31,7 @@ interface Column {
  * avaliada uma vez, na importação, e a troca de idioma é ao vivo (a mesma
  * razão que matou as `ENVIRONMENT_*` na Task 1 e os `DETAIL_*` na Task 2).
  */
-export function tableColumns(variant: 'model' | 'project', showCost: boolean, lang: Language): Column[] {
+export function tableColumns(variant: 'model' | 'project', showCost: boolean, lang: Language, quota = false): Column[] {
   const msg = (width: string): Column => ({ id: 'msg', width, header: tUi(lang, 'uso.painel.tabela.msg') });
   const tok = (): Column => ({
     id: 'tok',
@@ -42,7 +42,10 @@ export function tableColumns(variant: 'model' | 'project', showCost: boolean, la
   const cost = (width: string): Column => ({ id: 'cost', width, header: tUi(lang, 'uso.painel.tabela.custo') });
   const share: Column = { id: 'share', width: 'col-share', header: '' };
   if (variant === 'model') {
-    return showCost ? [msg('col-msg'), tok(), cost('col-cost')] : [msg('col-msg'), tok()];
+    // Antigravity: a coluna "Cota" (grupo + barra 5 h dele) logo depois do
+    // nome — é a pergunta "esse modelo ainda tem cota?" ao lado de quem gasta.
+    const head: Column[] = quota ? [{ id: 'quota', width: 'col-quota', header: tUi(lang, 'uso.painel.tabela.grupo') }] : [];
+    return [...head, ...(showCost ? [msg('col-msg'), tok(), cost('col-cost')] : [msg('col-msg'), tok()])];
   }
   return showCost ? [share, msg('col-msg-sm'), cost('col-cost-sm')] : [share, msg('col-msg-sm'), tok()];
 }
@@ -54,6 +57,7 @@ export function UsageTable({
   hint,
   keyHeader,
   showCost,
+  quota = false,
 }: {
   model: TableModel;
   variant: 'model' | 'project';
@@ -61,9 +65,11 @@ export function UsageTable({
   hint?: string;
   keyHeader: string;
   showCost: boolean;
+  /** Mostra a coluna "Cota" (tabela por modelo do Antigravity). */
+  quota?: boolean;
 }): JSX.Element {
   const { t, lang } = useT();
-  const columns = tableColumns(variant, showCost, lang);
+  const columns = tableColumns(variant, showCost, lang, quota);
   return (
     <div className="usage-section">
       <div className="usage-section-head">
@@ -83,6 +89,8 @@ export function UsageTable({
             {columns.map((column) =>
               column.id === 'share' ? (
                 <th key={column.id} className="usage-share" />
+              ) : column.id === 'quota' ? (
+                <th key={column.id}>{column.header}</th>
               ) : (
                 <th key={column.id} className="num" title={column.headerTitle}>
                   {column.header}
@@ -100,8 +108,8 @@ export function UsageTable({
           <tr>
             <td>{t('uso.painel.tabela.total')}</td>
             {columns.map((column) =>
-              column.id === 'share' ? (
-                <td key={column.id} className="usage-share" />
+              column.id === 'share' || column.id === 'quota' ? (
+                <td key={column.id} className={column.id === 'share' ? 'usage-share' : undefined} />
               ) : (
                 <td key={column.id} className="mono num">
                   {model.total[column.id === 'msg' ? 'messages' : column.id === 'tok' ? 'tokens' : 'cost']}
@@ -138,6 +146,32 @@ function Row({ row, columns }: { row: TableRowModel; columns: readonly Column[] 
                 <span className="usage-share-track">
                   <span className="usage-share-fill" style={{ width: `${row.share}%` }} />
                 </span>
+              )}
+            </td>
+          );
+        }
+        if (column.id === 'quota') {
+          // Modelo sem grupo reconhecido: célula vazia, a coluna continua no
+          // lugar (o `colgroup` casa por posição).
+          const quota = row.quota;
+          return (
+            <td key={column.id} className="usage-quota" title={quota?.title}>
+              {quota && (
+                <>
+                  <span className="usage-quota-group">{quota.group}</span>
+                  {quota.pct !== '' && (
+                    <span
+                      className="usage-share-track usage-quota-track"
+                      role="meter"
+                      aria-label={quota.title}
+                      aria-valuenow={quota.fill}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
+                      <span className={`limit-row-fill ${quota.level}`} style={{ width: `${quota.fill}%` }} />
+                    </span>
+                  )}
+                </>
               )}
             </td>
           );

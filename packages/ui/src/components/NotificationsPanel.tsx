@@ -3,8 +3,9 @@ import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api.js';
 import { formatRelativeTime } from '@bridge/shared';
 import { useT } from '../i18n.js';
-import { mergeNotifications, notificationKindLabel, sessionLabel } from '../sidebarModel.js';
+import { agentOf, mergeNotifications, notificationKindLabel, sessionLabel } from '../sidebarModel.js';
 import { CloseIcon } from './icons.js';
+import { AgentMark } from './sidebar/AgentMark.js';
 import { StateRing } from './sidebar/StateRing.js';
 
 const HISTORY_LIMIT = 100;
@@ -128,6 +129,9 @@ export function NotificationsPanel({ unread, sessions, workspaceName, left, onPi
         {visible.map((n) => {
           const read = n.readAt !== undefined;
           const session = sessions[n.sessionId];
+          // A marca do agente da sessão que alertou. Sessão já
+          // fechada (fora do `sessions`) ou shell puro: sem marca.
+          const mark = session ? agentOf(session) : undefined;
           return (
             <button
               key={n.id}
@@ -138,6 +142,7 @@ export function NotificationsPanel({ unread, sessions, workspaceName, left, onPi
                 onPick(n);
               }}
             >
+              <AgentMark agent={mark} />
               <StateRing state={ringOf(n.kind)} />
               <span className="notification-body">
                 {/*

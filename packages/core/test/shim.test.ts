@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import { tmpDir } from './tmp.js';
@@ -217,4 +219,84 @@ describe('bridge-hook.cjs (shim)', () => {
     c.deps.pty.write(session.id, 'q\n');
     await c.deps.pty.kill(session.id);
   }, 15000);
+});
+
+/**
+ * `@env`. O agy lê UM `hooks.json` global, sem `--settings`
+ * por invocação, então a linha gravada lá não pode carregar o id da sessão: ela
+ * leva o token `@env` e o shim lê `BRIDGE_SESSION` do ambiente que o agy herdou
+ * do PTY do Bridge. Os dois testes sobem um servidor HTTP de mentira em vez do
+ * core: o que se cobra aqui é a URL que o shim monta (e a ausência dela), não o
+ * que o core faz com o evento.
+ */
+describe('bridge-hook.cjs @env', () => {
+  const shim = join(__dirname, '..', 'bin', 'bridge-hook.cjs');
+
+  async function fakeCore(): Promise<{ port: number; urls: string[]; close: () => Promise<void> }> {
+    const urls: string[] = [];
+    const server = createServer((req, res) => {
+      urls.push(req.url ?? '');
+      req.resume();
+      req.on('end', () => {
+        res.setHeader('content-type', 'application/json');
+        res.end('{"decision":"allow"}');
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    return { port, urls, close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
+  }
+
+  it('com BRIDGE_SESSION: POSTa em /hooks/<BRIDGE_SESSION>/PreToolUse e ecoa a resposta', async () => {
+    const fake = await fakeCore();
+    try {
+      const env = { ...process.env, BRIDGE_PORT: String(fake.port), BRIDGE_TOKEN: 'T', BRIDGE_SESSION: 'sess-123' };
+      const payload = JSON.stringify({ conversationId: 'c1', toolCall: { name: 'run_command', args: { CommandLine: 'npm test' } } });
+      const { stdout, exitCode } = await runShim(shim, '@env', 'PreToolUse', env, payload);
+
+      expect(exitCode).toBe(0);
+      expect(stdout).toBe('{"decision":"allow"}');
+      expect(fake.urls).toEqual(['/hooks/sess-123/PreToolUse?token=T']);
+    } finally {
+      await fake.close();
+    }
+  }, 10000);
+
+  it('core libera com {} (formato Claude): no agy vira {"decision":"ask"} — {} é deny no agy 1.4.2', async () => {
+    const urls: string[] = [];
+    const server = createServer((req, res) => {
+      urls.push(req.url ?? '');
+      req.resume();
+      req.on('end', () => res.end('{}'));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    try {
+      const env = { ...process.env, BRIDGE_PORT: String(port), BRIDGE_TOKEN: 'T', BRIDGE_SESSION: 'sess-1' };
+      expect((await runShim(shim, '@env', 'PreToolUse', env, '{}')).stdout).toBe('{"decision":"ask"}');
+      // Stop e o Claude (id explícito) seguem com {}.
+      expect((await runShim(shim, '@env', 'Stop', env, '{}')).stdout).toBe('{}');
+      expect((await runShim(shim, 'sess-1', 'PreToolUse', env, '{}')).stdout).toBe('{}');
+      expect(urls).toHaveLength(3);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 15000);
+
+  it('sem BRIDGE_SESSION (agy num terminal fora do Bridge): {"decision":"ask"} e exit 0, sem request nenhum', async () => {
+    const fake = await fakeCore();
+    try {
+      const env: NodeJS.ProcessEnv = { ...process.env, BRIDGE_PORT: String(fake.port), BRIDGE_TOKEN: 'T' };
+      delete env.BRIDGE_SESSION;
+      const start = Date.now();
+      const { stdout, exitCode } = await runShim(shim, '@env', 'PreToolUse', env, '{}');
+
+      expect(exitCode).toBe(0);
+      expect(stdout).toBe('{"decision":"ask"}');
+      expect(fake.urls).toEqual([]);
+      expect(Date.now() - start).toBeLessThan(4000);
+    } finally {
+      await fake.close();
+    }
+  }, 10000);
 });

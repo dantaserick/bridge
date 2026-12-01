@@ -122,6 +122,13 @@ export function shellLaunch(kind: EnvironmentKind, ctx: LaunchCtx): LaunchSpec {
     // O `claude.cmd` da sessão lê o alvo DAQUI (ver `HOSTED_BIN_ENV`): o
     // ambiente é UTF-16 e atravessa acento; o corpo do .cmd, lido em codepage
     // OEM pelo cmd.exe, não atravessaria.
+    //
+    // Chave com capitalização FIXA, ao contrário do `prependPath`, e de
+    // propósito: o `PATH` sempre existe e o Windows decide como ele vem
+    // (`Path`), então ali é preciso achar a chave; esta variável é do Bridge e
+    // só chega herdada quando o core roda dentro de uma sessão do próprio
+    // Bridge — com esta mesma grafia, que a atribuição sobrescreve. Uma
+    // variante de outra caixa só existiria digitada à mão.
     env[HOSTED_BIN_ENV] = hosted.target.cmd;
   }
   switch (kind) {

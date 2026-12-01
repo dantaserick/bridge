@@ -34,6 +34,9 @@ await build({
   // por string EXATA, então um import de subcaminho (`pkg/sub`) cairia dentro
   // do bundle — justamente o que a regra acima diz pra manter fora. As deps
   // continuam chegando ao app pelo `stage-core.mjs` do shell.
+  // Mesma fonte única da CLI (`__CLI_VERSION__`): a versão que o `hello`
+  // carrega é a do `package.json` deste pacote, substituída no build.
+  define: { __CORE_VERSION__: JSON.stringify(pkg.version) },
   external: Object.keys(pkg.dependencies ?? {})
     .filter((name) => !name.startsWith('@bridge/'))
     .flatMap((name) => [name, `${name}/*`]),

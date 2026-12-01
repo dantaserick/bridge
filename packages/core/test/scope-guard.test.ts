@@ -180,8 +180,24 @@ describe('isWithinRoot — contenção', () => {
 describe('declaredPaths — quais ferramentas e quais campos', () => {
   it('só as ferramentas de caminho entram', () => {
     for (const tool of SCOPE_GUARDED_TOOLS) {
-      expect(declaredPaths(tool, { file_path: 'x.ts', path: 'p', notebook_path: 'n.ipynb' }).length).toBeGreaterThan(0);
+      expect(
+        declaredPaths(tool, { file_path: 'x.ts', path: 'p', notebook_path: 'n.ipynb', TargetFile: 't.ts' }).length,
+      ).toBeGreaterThan(0);
     }
+  });
+
+  it('escritores do Antigravity declaram SÓ o `TargetFile`', () => {
+    for (const tool of ['write_to_file', 'replace_file_content', 'multi_replace_file_content']) {
+      expect(SCOPE_GUARDED_TOOLS.has(tool)).toBe(true);
+      expect(declaredPaths(tool, { TargetFile: 'D:\\fora\\x.ts', file_path: 'C:\\outro.ts' })).toEqual(['D:\\fora\\x.ts']);
+      // `TargetFile` ausente = nenhum caminho declarado (passa sem opinião).
+      expect(declaredPaths(tool, { CodeContent: 'x' })).toEqual([]);
+    }
+  });
+
+  it('`view_file` do Antigravity NÃO é julgado (leitura fica de fora de propósito)', () => {
+    expect(SCOPE_GUARDED_TOOLS.has('view_file')).toBe(false);
+    expect(declaredPaths('view_file', { AbsolutePath: 'D:\\fora\\x.ts' })).toEqual([]);
   });
 
   it('Bash NÃO é julgado — nem com um caminho dentro do comando', () => {
@@ -340,6 +356,24 @@ describe('checkScope — o veredito por chamada de ferramenta', () => {
     const v = checkScope({ toolName: 'Grep', toolInput: { pattern: 'x', path: b }, cwd: a, root });
     expect(violationPath(v!)).toBe(b);
   });
+
+  it('escrita do Antigravity no worktree IRMÃO é barrada pelo `TargetFile`', () => {
+    const { a, b } = twoWorktrees();
+    const root = scopeRootOf(workspaceOf({ cwd: a, worktree: { base: 'main', path: a } }))!;
+    for (const toolName of ['write_to_file', 'replace_file_content', 'multi_replace_file_content']) {
+      const fora = checkScope({ toolName, toolInput: { TargetFile: join(b, 'alheio.ts') }, cwd: a, root });
+      expect(violationPath(fora!)).toBe(join(b, 'alheio.ts'));
+      expect(checkScope({ toolName, toolInput: { TargetFile: join(a, 'meu.ts') }, cwd: a, root })).toBeUndefined();
+    }
+  });
+
+  it('`view_file` de fora passa', () => {
+    const { a, b } = twoWorktrees();
+    const root = scopeRootOf(workspaceOf({ cwd: a, worktree: { base: 'main', path: a } }))!;
+    expect(
+      checkScope({ toolName: 'view_file', toolInput: { AbsolutePath: join(b, 'alheio.ts') }, cwd: a, root }),
+    ).toBeUndefined();
+  });
 });
 
 describe('scopeDenyReply — o JSON exato que o Claude Code lê', () => {
@@ -364,6 +398,17 @@ describe('scopeDenyReply — o JSON exato que o Claude Code lê', () => {
     // o corpo verbatim e não escolhe campo, então duas decisões na mesma
     // resposta só criariam ambiguidade.
     expect(reply).not.toHaveProperty('decision');
+  });
+
+  it('pro Antigravity é `{ decision: deny, reason }` com a MESMA razão', () => {
+    const { a, b } = twoWorktrees();
+    const root = scopeRootOf(workspaceOf({ cwd: a, worktree: { base: 'main', path: a } }))!;
+    const v = checkScope({ toolName: 'write_to_file', toolInput: { TargetFile: join(b, 'alheio.ts') }, cwd: a, root })!;
+    const claude = scopeDenyReply(v, root, 'pt-BR') as { hookSpecificOutput: { permissionDecisionReason: string } };
+    expect(scopeDenyReply(v, root, 'pt-BR', 'antigravity')).toEqual({
+      decision: 'deny',
+      reason: claude.hookSpecificOutput.permissionDecisionReason,
+    });
   });
 
   it('num workspace de repositório a redação muda (não existe "worktree desta tarefa")', () => {

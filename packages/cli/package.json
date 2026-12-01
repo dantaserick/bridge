@@ -1,6 +1,6 @@
 {
   "name": "@bridge/cli",
-  "version": "0.18.2",
+  "version": "0.22.2",
   "private": true,
   "license": "FSL-1.1-MIT",
   "type": "module",
@@ -18,6 +18,7 @@
     "@types/node": "^24.0.0",
     "esbuild": "^0.25.0",
     "typescript": "^5.8.0",
-    "vitest": "^3.2.0"
+    "vitest": "^3.2.0",
+    "ws": "^8.18.0"
   }
 }

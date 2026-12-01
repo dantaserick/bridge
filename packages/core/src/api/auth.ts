@@ -128,29 +128,51 @@ function bearerFrom(req: FastifyRequest): string | undefined {
 }
 
 /**
- * A UI do Bridge é servida de `http://127.0.0.1:<porta>` (Vite em dev, o
- * shell Electron depois). Qualquer outra origem batendo no `/ws` — ou em
- * `/api` (R12 da Fase 3) — é uma página de terceiro tentando usar o token
- * vazado. O WebSocket do browser não é barrado por CORS, e um `POST` de
- * formulário/`fetch` simples também sai antes do preflight, então a checagem
- * tem que ser explícita aqui. Cliente sem Origin (o `ws` do Node, a CLI, o
- * shim, o main do Electron) passa: quem não é browser não forja origem.
+ * Porta do Vite do `npm run dev:ui` — a MESMA de `packages/ui/vite.config.ts`
+ * e do `DEV_PORT` do `shell/src/resolveUi.ts`. O proxy do Vite repassa o
+ * `Origin` do navegador intacto (`changeOrigin` só reescreve o `Host`), então em
+ * dev o core vê `http://127.0.0.1:5173`.
  */
-const LOOPBACK_ORIGIN = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/;
+const VITE_DEV_ORIGIN = 'http://127.0.0.1:5173';
 
-/** `true` = tem `Origin` e ela NÃO é loopback (a única razão pra 403). */
-function foreignOrigin(req: FastifyRequest): boolean {
+/**
+ * Origem PINADA: a única página de navegador que fala com `/ws` e `/api` é a UI
+ * do Bridge, e ela sempre usa `location.host` (nunca uma URL absoluta pro
+ * core). Então a origem aceita é exatamente a de quem serviu a UI:
+ *
+ * - o próprio core, na porta VINCULADA (`127.0.0.1` é o que o shell carrega;
+ *   `localhost` é o que alguém digita na barra pra usar a UI web);
+ * - o Vite em `127.0.0.1:5173`, só quando há dev server: core sem UI servida
+ *   (`dev:core`, que é o par do `dev:ui`) ou `BRIDGE_DEV=1` (o `dev:app` sobe o
+ *   core COM `BRIDGE_UI_DIR` e herda a variável do shell).
+ *
+ * Loopback em OUTRA porta é outro programa — o dev server de um projeto seu,
+ * por exemplo — e é recusado mesmo com o token certo. Até a 0.18 a regra era
+ * "qualquer porta loopback" e só o token segurava. O WebSocket do navegador
+ * não é barrado por CORS, e um `POST` de formulário/`fetch` simples também
+ * sai antes do preflight, então a checagem tem que ser explícita aqui. Cliente
+ * sem Origin (o `ws` do Node, a CLI, o shim, o `fetch` do main do Electron)
+ * passa: quem não é navegador não forja origem, e o que o autentica é o token.
+ */
+function allowedOrigins(boundPort: number, devUi: boolean): Set<string> {
+  const own = [`http://127.0.0.1:${boundPort}`, `http://localhost:${boundPort}`];
+  if (devUi) own.push(VITE_DEV_ORIGIN);
+  return new Set(own);
+}
+
+/** `true` = tem `Origin` e ela NÃO é a da UI (a única razão pra 403). */
+function foreignOrigin(req: FastifyRequest, boundPort: number, devUi: boolean): boolean {
   const origin = req.headers.origin;
-  return typeof origin === 'string' && !LOOPBACK_ORIGIN.test(origin);
+  return typeof origin === 'string' && !allowedOrigins(boundPort, devUi).has(origin);
 }
 
 /**
  * Único ponto de autenticação do core. `/api/*` e `/ws` exigem o bearer (o
  * `/ws` também aceita `?token=` pois um cliente WebSocket de browser não
  * consegue mandar header custom no handshake) e recusam com 403 um `Origin`
- * fora do loopback; `/hooks/*` exige `?token=` e recusa qualquer chamada com
- * header Origin (só o shim local, nunca um browser, deve conseguir bater
- * nessa rota).
+ * que não seja o da UI (`allowedOrigins`); `/hooks/*` exige `?token=` e recusa
+ * qualquer chamada com header Origin (só o shim local, nunca um navegador,
+ * deve conseguir bater nessa rota).
  *
  * A classificação é DEFAULT-DENY (`effectiveZone`): vale a união do que o
  * caminho cru (o que o roteador enxerga) e o normalizado dizem, e um prefixo
@@ -173,6 +195,14 @@ export function registerAuth(
    * enquanto o core vive e a resposta tem que sair no idioma de AGORA.
    */
   language: () => Language,
+  /**
+   * A porta REAL do core (`core.deps.boundPort`). Função pelo mesmo motivo do
+   * `language`: com `port: 0` ela só existe depois do `listen()`, e o hook é
+   * registrado antes.
+   */
+  boundPort: () => number,
+  /** Há dev server do Vite na frente (ver `allowedOrigins`). */
+  devUi: boolean,
 ): void {
   app.addHook('onRequest', async (req: FastifyRequest, reply: FastifyReply) => {
     const rawUrl = req.raw.url ?? '';
@@ -206,7 +236,7 @@ export function registerAuth(
       // (log colado, extensão curiosa) não pode dirigir a API — e sem esta
       // linha o CORS não segura nada, porque a resposta ser ilegível pra ela
       // não desfaz o efeito colateral do `POST` que já rodou.
-      if (foreignOrigin(req)) {
+      if (foreignOrigin(req, boundPort(), devUi)) {
         reply.code(403).send({ error: t(language(), 'core.erro.originNaoPermitida') });
         return;
       }
@@ -217,7 +247,7 @@ export function registerAuth(
     }
 
     if (zone === 'ws') {
-      if (foreignOrigin(req)) {
+      if (foreignOrigin(req, boundPort(), devUi)) {
         reply.code(403).send({ error: t(language(), 'core.erro.originNaoPermitida') });
         return;
       }

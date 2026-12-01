@@ -1,6 +1,10 @@
 import type { HelloState } from '@bridge/shared';
 import type { Core } from '../core.js';
 
+/** Substituída pelo esbuild (`define`); em `tsx src/index.ts` não existe. */
+declare const __CORE_VERSION__: string;
+export const CORE_VERSION = typeof __CORE_VERSION__ !== 'undefined' ? __CORE_VERSION__ : 'dev';
+
 /**
  * O snapshot inteiro (spec §8): o corpo de `GET /api/state` E o `hello` do
  * WS. Existe em um lugar só porque os dois TÊM que ser idênticos — quando o
@@ -28,5 +32,8 @@ export function snapshotState(core: Core): HelloState {
     // token) ficou com a ACL herdada. A UI mostra uma faixa; sem isso a falha
     // ficaria só no log, que ninguém abre.
     instanceAclApplied: core.deps.instanceAclApplied,
+    // A versão do core que está de pé — é o que Configurações → Sistema e o
+    // `bridge status` mostram; a CLI tem a própria e as duas podem divergir.
+    version: CORE_VERSION,
   };
 }

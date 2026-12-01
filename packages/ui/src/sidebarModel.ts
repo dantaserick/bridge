@@ -11,6 +11,7 @@
  */
 import { INTL_LOCALE, STATE_SEVERITY, sanitizeDisplay } from '@bridge/shared';
 import type {
+  AgentId,
   GitStatus,
   Language,
   LauncherStatus,
@@ -22,6 +23,7 @@ import type {
   Workspace,
 } from '@bridge/shared';
 import { tUi } from './i18n.js';
+import { agentDisplayName } from './restore.js';
 import type { GroupPrefs } from './sidebarPrefs.js';
 
 /** Grupo dos workspaces que não pertencem a repositório nenhum. */
@@ -212,8 +214,9 @@ export function filtersUntrusted(git: GitStatus | undefined): boolean {
  * sendo `kind: 'shell'` — sem a frase, "por que este shell virou claude?" não
  * tem resposta em lugar nenhum da tela.
  */
-export function hostedRowTitle(lang: Language): string {
-  return tUi(lang, 'sidebar.hospedada.titulo');
+export function hostedRowTitle(lang: Language, agent: AgentId): string {
+  // O shell também hospeda o `agy` (troca de agente).
+  return tUi(lang, 'sidebar.hospedada.titulo', { agente: agentDisplayName(lang, agent) });
 }
 
 /**
@@ -235,6 +238,17 @@ export function runsAgent(session: Session): boolean {
 }
 
 /**
+ * De qual agente é a marca desenhada antes do anel. Mesmo
+ * critério do `sessionLabel` — `hosted?.agent` antes do `agent` —, pra a marca
+ * nunca contradizer o nome escrito ao lado dela. Sessão de agente sem `agent`
+ * é linha de banco anterior ao Antigravity, quando só existia o Claude. Shell
+ * puro não tem marca (`undefined`).
+ */
+export function agentOf(session: Session): AgentId | undefined {
+  return session.hosted?.agent ?? (session.kind === 'agent' ? (session.agent ?? 'claude') : undefined);
+}
+
+/**
  * O rótulo da sessão, num lugar só: a linha da sidebar, o cabeçalho do painel,
  * o painel de notificações e as confirmações de encerrar.
  *
@@ -243,6 +257,8 @@ export function runsAgent(session: Session): boolean {
  * um Claude Code trabalhando dentro dela.
  */
 export function sessionLabel(session: Session, lang: Language): string {
+  // O assunto da conversa (título OSC do agente) ganha do nome do agente.
+  if (session.title && runsAgent(session)) return session.title;
   if (session.kind === 'agent') return session.agent ?? tUi(lang, 'sidebar.sessao.agente');
   if (session.hosted) return session.hosted.agent;
   // `shell` é o nome do que está rodando ali, como `claude`: nome próprio não se
@@ -268,9 +284,14 @@ export function sessionDetail(session: Session, lang: Language): string {
   return parts.length <= 2 ? session.cwd : `…\\${parts.slice(-2).join('\\')}`;
 }
 
-/** O `title` da linha da sessão. Só a hospedeira tem um. */
+/**
+ * O `title` da linha da sessão: o assunto inteiro (a linha o corta com
+ * reticências) e, na hospedeira, o aviso dela.
+ */
 export function sessionRowTitle(session: Session, lang: Language): string | undefined {
-  return session.hosted ? hostedRowTitle(lang) : undefined;
+  const topic = session.title && runsAgent(session) ? session.title : undefined;
+  const hosted = session.hosted ? hostedRowTitle(lang, session.hosted.agent) : undefined;
+  return topic && hosted ? `${topic}\n${hosted}` : (topic ?? hosted);
 }
 
 /**
@@ -363,16 +384,22 @@ export function workspaceRowLabel(input: {
   return parts.join(', ');
 }
 
-/** O `aria-label` de uma sessão dentro do workspace expandido. */
+/**
+ * O `aria-label` de uma sessão dentro do workspace expandido.
+ *
+ * `agent` (o `agentOf` da sessão): a marca do agente é
+ * `aria-hidden`, então quando o rótulo é o título OSC (o assunto da conversa)
+ * o nome do agente entra aqui — senão o leitor de tela nunca sabe de qual
+ * agente é a linha. Quando o rótulo JÁ é o agente (`claude`, `antigravity`),
+ * não repete.
+ */
 export function sessionRowLabel(
-  input: { label: string; state: SessionState; detail: string; focused: boolean },
+  input: { label: string; state: SessionState; detail: string; focused: boolean; agent?: AgentId },
   lang: Language,
 ): string {
-  const parts = [
-    tUi(lang, 'sidebar.linha.sessao', { rotulo: input.label }),
-    sessionStateLabel(input.state, lang),
-    input.detail,
-  ];
+  const parts = [tUi(lang, 'sidebar.linha.sessao', { rotulo: input.label })];
+  if (input.agent && input.label !== input.agent) parts.push(agentDisplayName(lang, input.agent));
+  parts.push(sessionStateLabel(input.state, lang), input.detail);
   if (input.focused) parts.push(tUi(lang, 'sidebar.linha.emFoco'));
   return parts.join(', ');
 }

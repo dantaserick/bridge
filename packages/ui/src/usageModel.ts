@@ -20,9 +20,11 @@
  * troca de idioma é ao vivo).
  */
 import {
+  AGY_WINDOW_PREFIX,
   formatCount,
   formatTokens,
   formatUsd,
+  limitAgent,
   MAX_USAGE_RANGE_DAYS,
   MIN_USAGE_DAY,
   sanitizeDisplay,
@@ -32,10 +34,12 @@ import {
 import type {
   Language,
   MessageKey,
+  UsageAgent,
   UsageAnchoredRange,
   UsageByModel,
   UsageByProject,
   UsageDay,
+  UsageLimitWindow,
   UsageRange,
   UsageReport,
   UsageScanProgress,
@@ -59,6 +63,18 @@ export function noPriceLabel(lang: Language): string {
 /** `US$ 1,23`, ou `sem preço` quando o core devolveu `cost: null`. */
 export function formatCost(value: number | null, lang: Language): string {
   return value === null ? noPriceLabel(lang) : formatUsd(value, lang);
+}
+
+/** O traço do custo que não existe (Antigravity). Símbolo, não copy. */
+export const NO_COST = '—';
+
+/**
+ * O custo de uma célula do relatório. No Antigravity é SEMPRE `—`: o `agy` não
+ * tem tabela de preço, e "sem preço" em cada linha leria como um
+ * defeito de configuração que a pessoa poderia consertar — não pode.
+ */
+function reportCost(report: UsageReport, value: number | null, lang: Language): string {
+  return report.agent === 'antigravity' ? NO_COST : formatCost(value, lang);
 }
 
 // --------------------------------------------------------- nome de modelo
@@ -158,12 +174,26 @@ const PANEL_KEYS: Record<string, MessageKey> = {
   seven_day: 'uso.janela.semana',
 };
 
+/**
+ * A chave equivalente do Claude de uma janela do Antigravity (`agy:<bucket.id>`),
+ * pelo SUFIXO do id — a mesma regra do `windowLabel` do core, que lê do banco e
+ * só tem a chave. Sufixo desconhecido sai como o id sem o prefixo: a chave
+ * `agy:` crua nunca chega à tela.
+ */
+function agyKey(window: string): string | undefined {
+  if (!window.startsWith(AGY_WINDOW_PREFIX)) return undefined;
+  if (window.endsWith('-5h')) return 'five_hour';
+  if (window.endsWith('-weekly')) return 'seven_day';
+  return window.slice(AGY_WINDOW_PREFIX.length);
+}
+
 /** Rótulo do cartão do painel a partir da chave crua do payload. */
 export function windowLabel(window: string, lang: Language): WindowLabel {
-  const known = PANEL_KEYS[window];
+  const key = agyKey(window) ?? window;
+  const known = PANEL_KEYS[key];
   // A chave crua vem do payload da statusline (A5) e vira rótulo e
   // `aria-label`: limpa e cortada, como tudo que veio de fora (BU-13).
-  return known ? { label: tUi(lang, known), raw: false } : { label: displayText(window, 64), raw: true };
+  return known ? { label: tUi(lang, known), raw: false } : { label: displayText(key, 64), raw: true };
 }
 
 const STRIP_KEYS: Record<string, MessageKey> = {
@@ -177,8 +207,9 @@ const STRIP_KEYS: Record<string, MessageKey> = {
  * texto completo.
  */
 export function stripWindowLabel(window: string, lang: Language): string {
-  const known = STRIP_KEYS[window];
-  return known ? tUi(lang, known) : displayText(window, 64);
+  const key = agyKey(window) ?? window;
+  const known = STRIP_KEYS[key];
+  return known ? tUi(lang, known) : displayText(key, 64);
 }
 
 // ---------------------------------------------------------------- reset
@@ -349,6 +380,11 @@ export interface EmptyState {
   title: string;
   home: string;
   hint: string;
+  /**
+   * `true` = a frase já cita a pasta (`uso.agy.vazio` tem `{home}` no meio) e o
+   * componente não repete o `home` ao lado.
+   */
+  homeInTitle?: boolean;
 }
 
 export function emptyHeaderNote(lang: Language): string {
@@ -370,6 +406,12 @@ export function isEmpty(report: UsageReport): boolean {
 }
 
 export function emptyState(report: UsageReport, lang: Language): EmptyState {
+  // O Antigravity guarda as conversas em `<agentHome>\brain`; o Claude, em
+  // `<claudeHome>\projects`.
+  if (report.agent === 'antigravity') {
+    const home = `${report.agentHome.replace(/[\\/]+$/, '')}\\brain`;
+    return { title: tUi(lang, 'uso.agy.vazio', { home }), home, hint: emptyHint(lang), homeInTitle: true };
+  }
   const home = `${report.claudeHome.replace(/[\\/]+$/, '')}\\projects`;
   return { title: tUi(lang, 'uso.vazio.titulo'), home, hint: emptyHint(lang) };
 }
@@ -554,6 +596,106 @@ export function limitRows(
   });
 }
 
+// ---------------------------------------------- Antigravity (0.22.0)
+
+/** Os grupos de cota que o `/usage` do `agy` devolve (medição M4, 22/10). */
+export type AgyGroup = 'Gemini 4 Argon' | 'Gemini Models' | 'Claude and GPT models';
+
+/**
+ * Nome de exibição de um modelo do `agy` ("Gemini 4 Argon (Medium)", "Claude
+ * Opus 5.5 (High)", "GPT-OSS 120B (Medium)") → o grupo de cota que ele gasta.
+ * O esforço fica no nome: o grupo é o mesmo nos três.
+ *
+ * Argon ANTES de Gemini: "Gemini 4 Argon" casa as duas regras e tem cota
+ * própria. Modelo que nenhuma regra casa → `undefined`; quem chama não inventa
+ * grupo.
+ * casa: regex sobre o nome (mapa medido com `agy models` em 22/10); se o
+ * `/usage` passar a dizer quais modelos cada grupo cobre, troca por esse mapa.
+ */
+export function agyModelGroup(model: string): AgyGroup | undefined {
+  if (/argon/i.test(model)) return 'Gemini 4 Argon';
+  if (/gemini|flash|pro/i.test(model)) return 'Gemini Models';
+  if (/claude|opus|sonnet|gpt/i.test(model)) return 'Claude and GPT models';
+  return undefined;
+}
+
+/** As janelas de UM agente — o core manda as dos dois juntas. */
+export function limitsFor(limits: readonly UsageLimitWindow[], agent: UsageAgent): UsageLimitWindow[] {
+  return limits.filter((w) => limitAgent(w) === agent);
+}
+
+/** 5 h antes da semana dentro do grupo; o resto depois, na ordem de chegada. */
+function agyWindowRank(window: string): number {
+  if (window.endsWith('-5h')) return 0;
+  if (window.endsWith('-weekly')) return 1;
+  return 2;
+}
+
+/**
+ * As janelas agrupadas por `group`, na ORDEM em que os grupos chegaram — a do
+ * `/usage`, que o core preserva no banco. Janela sem grupo cai num grupo de
+ * nome vazio, que o painel desenha sem título.
+ */
+export function limitGroups(limits: readonly UsageLimitWindow[]): { group: string; windows: UsageLimitWindow[] }[] {
+  const groups = new Map<string, UsageLimitWindow[]>();
+  for (const w of limits) {
+    const key = w.group ?? '';
+    const list = groups.get(key);
+    if (list) list.push(w);
+    else groups.set(key, [w]);
+  }
+  return [...groups].map(([group, windows]) => ({
+    group,
+    windows: [...windows].sort((a, b) => agyWindowRank(a.window) - agyWindowRank(b.window)),
+  }));
+}
+
+/**
+ * A faixa do Antigravity na sidebar: no máximo 2 barras (5 h e semana) de UM
+ * grupo — o do modelo em uso quando há sessão `agy` com modelo conhecido e o
+ * `/usage` trouxe esse grupo; senão, o grupo mais consumido. Três grupos × duas
+ * janelas seriam seis barras numa coluna de 200 px.
+ *
+ * A lista passa pelo `settleLimits` ANTES da escolha: a foto
+ * do `agy` costuma ser velha (sem sessão viva, sem refresh), e o pico de um
+ * grupo cujo reset já passou é 0 %, não o número antigo.
+ */
+export function sidebarAgyWindows(
+  limits: readonly UsageLimitWindow[],
+  activeModel?: string,
+  now = Date.now(),
+): UsageLimitWindow[] {
+  const groups = limitGroups(settleLimits(limitsFor(limits, 'antigravity'), now));
+  if (groups.length === 0) return [];
+  const wanted = activeModel ? agyModelGroup(activeModel) : undefined;
+  const peak = (g: { windows: UsageLimitWindow[] }): number => Math.max(...g.windows.map((w) => w.usedPct));
+  const chosen =
+    groups.find((g) => wanted !== undefined && g.group === wanted) ??
+    groups.reduce((best, g) => (peak(g) > peak(best) ? g : best));
+  return chosen.windows.slice(0, 2);
+}
+
+/**
+ * O seletor "Claude | Antigravity" só aparece quando há o que escolher: o `agy`
+ * disponível (`GET /api/adapters`) ou alguma janela de limite dele já vista.
+ */
+export function showAgentToggle(
+  adapters: readonly { id: string; available: { ok: boolean } }[] | undefined,
+  limits: readonly UsageLimitWindow[],
+): boolean {
+  if (adapters?.some((a) => a.id === 'antigravity' && a.available.ok)) return true;
+  return limits.some((w) => limitAgent(w) === 'antigravity');
+}
+
+/**
+ * O agente do painel diante do seletor: se o seletor some
+ * (o `agy` deixou de estar disponível e não há janela dele), o painel volta
+ * para o Claude — no Antigravity, sem botão, o dono não teria como sair.
+ */
+export function panelAgent(agent: UsageAgent, showAgents: boolean): UsageAgent {
+  return showAgents ? agent : 'claude';
+}
+
 // ------------------------------------------ limite de USO atingido (100 %)
 
 /**
@@ -576,7 +718,7 @@ export interface UsageLimitBadge {
  * servidor não é seu, não escala com plano nenhum e passa sozinho.
  */
 export function usageLimitBadge(
-  limits: readonly { window: string; usedPct: number; resetsAt?: number }[],
+  limits: readonly { window: string; usedPct: number; resetsAt?: number; group?: string }[],
   lang: Language,
   now = Date.now(),
 ): UsageLimitBadge | undefined {
@@ -587,11 +729,20 @@ export function usageLimitBadge(
   const reset = resetText(reached.resetsAt, lang, now);
   // Curto no selo (`5h`, `sem`), por extenso no tooltip: a faixa da sidebar
   // tem uma linha, e "Limite de 5 horas" a estouraria.
-  const short = stripWindowLabel(reached.window, lang);
-  const { label } = windowLabel(reached.window, lang);
-  const text = reset
-    ? tUi(lang, 'uso.limite.atingido', { reset })
-    : tUi(lang, 'uso.limite.atingidoSemReset', { janela: short });
+  //
+  // Antigravity (0.22.0): a cota é POR GRUPO de modelos, e "limite atingido"
+  // sem dizer de qual grupo esconderia que trocar de modelo resolve. O nome do
+  // grupo já chega sanitizado do core; o corte aqui é o da tela.
+  const group = reached.window.startsWith(AGY_WINDOW_PREFIX) && reached.group ? displayText(reached.group, 60) : undefined;
+  const strip = stripWindowLabel(reached.window, lang);
+  const short = group ? `${group} ${strip}` : strip;
+  const windowName = windowLabel(reached.window, lang).label;
+  const label = group ? `${group} · ${windowName}` : windowName;
+  const text = !reset
+    ? tUi(lang, 'uso.limite.atingidoSemReset', { janela: short })
+    : group
+      ? tUi(lang, 'uso.limite.atingidoGrupo', { grupo: group, reset })
+      : tUi(lang, 'uso.limite.atingido', { reset });
   return {
     text,
     title: tUi(lang, 'uso.limite.titulo', { janela: label, pct: Math.round(reached.usedPct) }),
@@ -658,7 +809,7 @@ export function totalCards(report: UsageReport, opts: { showCost: boolean }, lan
       label: tUi(lang, 'uso.cartao.custo'),
       // `costPartial` não vira asterisco no cartão: quem explica é o aviso
       // abaixo da tabela, que diz QUAL modelo ficou de fora.
-      value: formatCost(t.cost, lang),
+      value: reportCost(report, t.cost, lang),
       sub: period,
     });
   }
@@ -929,6 +1080,12 @@ export interface TableRowModel {
   unpriced: boolean;
   /** Largura da barra de participação; ausente na linha "outros". */
   share?: number;
+  /**
+   * Antigravity: o grupo de cota do modelo e a barra 5 h dele (a da semana
+   * quando o grupo não tem 5 h, caso do Argon). Ausente no Claude e em modelo
+   * que nenhum grupo reconhece.
+   */
+  quota?: { group: string; pct: string; level: QuotaLevel; fill: number; title: string };
 }
 
 export interface TableModel {
@@ -1014,18 +1171,54 @@ function shareValue(item: UsageTotals, basis: 'cost' | 'tokens'): number {
   return basis === 'cost' ? (item.cost ?? 0) : item.tokens;
 }
 
+/**
+ * A célula "Cota" de um modelo do `agy`. `limits` são as janelas VIVAS (as da
+ * sidebar), não as do relatório: o refresh de limites chega por `usage.changed`
+ * sem tocar dia nenhum, e o relatório não seria relido.
+ */
+function modelQuota(
+  model: string,
+  limits: readonly UsageLimitWindow[],
+  lang: Language,
+  now: number,
+): TableRowModel['quota'] {
+  const group = agyModelGroup(model);
+  if (!group) return undefined;
+  const windows = limitGroups(limitsFor(limits, 'antigravity')).find((g) => g.group === group)?.windows ?? [];
+  const [first] = settleLimits(windows.slice(0, 1), now);
+  if (!first) return { group, pct: '', level: 'ok', fill: 0, title: group };
+  const pct = `${Math.round(first.usedPct)}%`;
+  return {
+    group,
+    pct,
+    level: limitLevel(first.usedPct),
+    fill: barPercent(first.usedPct),
+    title: `${group} · ${windowLabel(first.window, lang).label} · ${pct}`,
+  };
+}
+
 /** A tabela "Por modelo": sem barra de participação, com a coluna de tokens. */
-export function modelTable(report: UsageReport, lang: Language): TableModel {
+export function modelTable(
+  report: UsageReport,
+  lang: Language,
+  limits: readonly UsageLimitWindow[] = report.limits,
+  now: number = Date.now(),
+): TableModel {
+  const agy = report.agent === 'antigravity';
   const { head, others } = topNWithOthers(report.byModel, MODEL_NOUN, lang);
-  const rows: TableRowModel[] = head.map((item: UsageByModel, i: number) => ({
-    id: `m${i}`,
-    key: displayText(item.model),
-    name: modelDisplayName(item.model),
-    messages: formatCount(item.messages, lang),
-    tokens: formatTokens(item.tokens, lang),
-    cost: formatCost(item.cost, lang),
-    unpriced: item.unpriced,
-  }));
+  const rows: TableRowModel[] = head.map((item: UsageByModel, i: number) => {
+    const quota = agy ? modelQuota(item.model, limits, lang, now) : undefined;
+    return {
+      id: `m${i}`,
+      key: displayText(item.model),
+      name: modelDisplayName(item.model),
+      messages: formatCount(item.messages, lang),
+      tokens: formatTokens(item.tokens, lang),
+      cost: reportCost(report, item.cost, lang),
+      unpriced: item.unpriced && !agy,
+      ...(quota ? { quota } : {}),
+    };
+  });
   if (others) {
     rows.push({
       id: '__outros__',
@@ -1033,7 +1226,7 @@ export function modelTable(report: UsageReport, lang: Language): TableModel {
       name: others.label,
       messages: formatCount(others.totals.messages, lang),
       tokens: formatTokens(others.totals.tokens, lang),
-      cost: formatCost(others.totals.cost, lang),
+      cost: reportCost(report, others.totals.cost, lang),
       unpriced: false,
     });
   }
@@ -1042,7 +1235,7 @@ export function modelTable(report: UsageReport, lang: Language): TableModel {
     total: {
       messages: formatCount(report.totals.messages, lang),
       tokens: formatTokens(report.totals.tokens, lang),
-      cost: formatCost(report.totals.cost, lang),
+      cost: reportCost(report, report.totals.cost, lang),
     },
     othersCount: others?.count ?? 0,
   };
@@ -1059,7 +1252,7 @@ export function projectTable(report: UsageReport, lang: Language): TableModel {
     name: projectName(item.project),
     messages: formatCount(item.messages, lang),
     tokens: formatTokens(item.tokens, lang),
-    cost: formatCost(item.cost, lang),
+    cost: reportCost(report, item.cost, lang),
     unpriced: false,
     share: barPercent(shareValue(item, basis), total),
   }));
@@ -1072,7 +1265,7 @@ export function projectTable(report: UsageReport, lang: Language): TableModel {
       name: others.label,
       messages: formatCount(others.totals.messages, lang),
       tokens: formatTokens(others.totals.tokens, lang),
-      cost: formatCost(others.totals.cost, lang),
+      cost: reportCost(report, others.totals.cost, lang),
       unpriced: false,
     });
   }
@@ -1081,7 +1274,7 @@ export function projectTable(report: UsageReport, lang: Language): TableModel {
     total: {
       messages: formatCount(report.totals.messages, lang),
       tokens: formatTokens(report.totals.tokens, lang),
-      cost: formatCost(report.totals.cost, lang),
+      cost: reportCost(report, report.totals.cost, lang),
     },
     othersCount: others?.count ?? 0,
   };
@@ -1106,6 +1299,7 @@ export function projectName(cwd: string): string {
  * consertar.
  */
 export function unpricedModels(report: UsageReport, lang: Language): string[] {
+  if (report.agent === 'antigravity') return [];
   const todos = report.byModel.filter((item) => item.unpriced).map((item) => displayText(item.model));
   if (todos.length <= TOP_N) return todos;
   // BU-13: esta lista rodava sobre `byModel` INTEIRO, sem o corte que as
@@ -1398,15 +1592,17 @@ export function switchRange(period: UsagePeriod, range: UsageRange, today: strin
 
 /**
  * A query de `GET /api/usage` pro período. Sem âncora sai só `range=…` — a
- * mesma URL de antes do parâmetro existir, byte a byte.
+ * mesma URL de antes do parâmetro existir, byte a byte. O `agent=` idem: só
+ * fora do Claude, que é o padrão da rota.
  */
-export function usageQuery(period: UsagePeriod): string {
+export function usageQuery(period: UsagePeriod, agent: UsageAgent = 'claude'): string {
+  const suffix = agent === 'claude' ? '' : `&agent=${agent}`;
   if (period.range === 'custom') {
-    return `range=custom&from=${encodeURIComponent(period.from)}&to=${encodeURIComponent(period.to)}`;
+    return `range=custom&from=${encodeURIComponent(period.from)}&to=${encodeURIComponent(period.to)}${suffix}`;
   }
   return period.anchor === undefined
-    ? `range=${period.range}`
-    : `range=${period.range}&anchor=${encodeURIComponent(period.anchor)}`;
+    ? `range=${period.range}${suffix}`
+    : `range=${period.range}&anchor=${encodeURIComponent(period.anchor)}${suffix}`;
 }
 
 /**

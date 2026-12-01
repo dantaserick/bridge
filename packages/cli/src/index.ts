@@ -2,11 +2,13 @@
 /**
  * `bridge` — cliente de linha de comando do core (spec §8). Parser minúsculo
  * de propósito: positionals, `--flag valor`, `--flag=valor`, `--flag`
- * (booleano), `--` (terminador — tudo depois é positional, mesmo começando
- * com `--`) e o `--json` global, sem dependência nenhuma.
+ * (booleano; os de `BOOLEAN_FLAGS` nunca comem o positional seguinte), `--`
+ * (terminador — tudo depois é positional, mesmo começando com `--`) e o
+ * `--json` global, sem dependência nenhuma.
  */
 import type { CommandResult, Ctx, Flags } from './commands.js';
 import {
+  cmdAsk,
   cmdFocus,
   cmdList,
   cmdNew,
@@ -37,6 +39,16 @@ interface ParsedArgv {
   json: boolean;
 }
 
+/**
+ * Flags que NUNCA levam valor. Sem esta lista o parser não tinha como saber,
+ * e `task new --no-agent <repo>` engolia o `<repo>` como valor da flag. Uma
+ * lista só, não uma por comando: os nomes não colidem entre comandos, e o
+ * parser roda antes de saber o comando. Não é "todo `--no-*`" porque o
+ * `--rescan` também é booleano e não tem o prefixo. Flag booleana nova que
+ * aceite positional depois dela entra AQUI — senão volta o traço antigo.
+ */
+const BOOLEAN_FLAGS: ReadonlySet<string> = new Set(['no-agent', 'no-ff', 'rescan', 'new']);
+
 export function parseArgv(argv: string[]): ParsedArgv {
   const positionals: string[] = [];
   const flags: Flags = {};
@@ -65,7 +77,7 @@ export function parseArgv(argv: string[]): ParsedArgv {
         continue;
       }
       const next = argv[i + 1];
-      if (next !== undefined && next !== '--' && !next.startsWith('--')) {
+      if (!BOOLEAN_FLAGS.has(raw) && next !== undefined && next !== '--' && !next.startsWith('--')) {
         flags[raw] = next;
         i += 1;
       } else {
@@ -89,6 +101,8 @@ const help = (lang: Language): string => t(lang, 'cli.ajuda', { versao: CLI_VERS
 async function dispatch(ctx: Ctx, positionals: string[], flags: Flags): Promise<CommandResult> {
   const [command, ...rest] = positionals;
   switch (command) {
+    case 'ask':
+      return cmdAsk(ctx, rest, flags);
     case 'notify':
       return cmdNotify(ctx, rest, flags);
     case 'list':
@@ -156,7 +170,7 @@ export async function run(argv: string[], env: NodeJS.ProcessEnv = process.env):
     if (positionals[0] === 'watch') return cmdWatch(instance, flags, json, lang);
     // `BRIDGE_SESSION` vira o header `X-Bridge-Session` de toda chamada: é a
     // sessão de onde o comando saiu (ver `Client`).
-    const result = await dispatch({ client, env, lang, showCost: settings.showCost }, positionals, flags);
+    const result = await dispatch({ client, env, lang, showCost: settings.showCost, json }, positionals, flags);
     if (json) console.log(JSON.stringify(result.json));
     else console.log(result.human);
     return 0;

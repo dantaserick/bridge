@@ -21,6 +21,17 @@ export default defineConfig({
      */
     env: {
       BRIDGE_CLAUDE_HOME: join(tmpdir(), 'bridge-sem-transcripts-do-teste'),
+      // O mesmo princípio pras pastas em que o core GRAVA:
+      // o `hooks.json` do agy (`~/.gemini/config`), a skill `bridge-peer-review`
+      // (`~/.claude/skills` e `~/.gemini/config/skills`) e a raiz dos
+      // transcripts do agy. Todo `launch` do Claude/Antigravity e a subida do
+      // core com o agy instalado escrevem ali; sem isto a suíte mexeria na
+      // configuração real do dono. Prefixo `bridge-` pro `globalSetup` varrer.
+      BRIDGE_GEMINI_CONFIG_DIR: join(tmpdir(), 'bridge-sem-gemini-config-teste'),
+      BRIDGE_CLAUDE_CONFIG_DIR: join(tmpdir(), 'bridge-sem-claude-config-teste'),
+      BRIDGE_ANTIGRAVITY_HOME: join(tmpdir(), 'bridge-sem-antigravity-home-teste'),
+      // Nunca o `agy` REAL da máquina: caminho que não existe = "não tem agy".
+      BRIDGE_ANTIGRAVITY_BIN: join(tmpdir(), 'bridge-sem-agy-teste', 'agy.exe'),
     },
     // R11 — varre o lixo de `%TEMP%` (perfis/repos/worktrees de execuções
     // anteriores que o `afterAll` não conseguiu apagar) antes de começar, e no

@@ -54,9 +54,9 @@ const IDIOMAS: Language[] = [PT, EN];
 // ---------------------------------------------------------------- o painel
 
 describe('painel — os dois idiomas', () => {
-  it('os três botões do painel vazio', () => {
-    expect(emptyPaneActions(EN).map((a) => a.label)).toEqual(['Open shell', 'Open Claude Code', 'Close pane']);
-    expect(emptyPaneActions(PT).map((a) => a.label)).toEqual(['Abrir shell', 'Abrir Claude Code', 'Fechar painel']);
+  it('os quatro botões do painel vazio', () => {
+    expect(emptyPaneActions(EN).map((a) => a.label)).toEqual(['Open shell', 'Open Claude Code', 'Open Antigravity', 'Close pane']);
+    expect(emptyPaneActions(PT).map((a) => a.label)).toEqual(['Abrir shell', 'Abrir Claude Code', 'Abrir Antigravity', 'Fechar painel']);
   });
 
   /**
@@ -80,10 +80,10 @@ describe('painel — os dois idiomas', () => {
 
 describe('recap — os dois idiomas', () => {
   it('a faixa e os dois botões', () => {
-    expect(recapBannerText(EN)).toBe('The previous conversation was not resumed (Claude opened a new session).');
+    expect(recapBannerText(EN, 'claude')).toBe('The previous conversation was not resumed (Claude Code opened a new session).');
     expect(recapActionLabel(EN)).toBe('Reopen with context');
     expect(recapDismissLabel(EN)).toBe('Dismiss');
-    expect(recapActionTitle(EN)).toContain('Claude Code prompt');
+    expect(recapActionTitle(EN, 'claude')).toContain('Claude Code prompt');
   });
 
   /**
@@ -108,7 +108,7 @@ describe('recap — os dois idiomas', () => {
   });
 
   it('as linhas de status embrulham o motivo do core sem retraduzi-lo', () => {
-    expect(recapSentMessage(120, EN)).toBe('Summary of the previous conversation sent to Claude Code (120 characters).');
+    expect(recapSentMessage(120, EN, 'claude')).toBe('Summary of the previous conversation sent to Claude Code (120 characters).');
     expect(recapFailureMessage(new Error('transcript gone'), EN)).toContain('transcript gone');
     expect(recapFailureMessage(new Error('transcript gone'), PT)).toContain('transcript gone');
   });
@@ -123,17 +123,17 @@ describe('restauração — os dois idiomas', () => {
    */
   it('as duas faixas são texto puro e trocam só a frase', () => {
     for (const lang of IDIOMAS) {
-      for (const faixa of [restoreHintBanner(lang), restoreResumeBanner(lang), restoreResumeBanner(lang, 'abcdef1234')]) {
+      for (const faixa of [restoreHintBanner(lang, 'claude'), restoreResumeBanner(lang, 'claude'), restoreResumeBanner(lang, 'claude', 'abcdef1234')]) {
         expect(faixa).not.toMatch(/\x1b|\r|\n/);
       }
     }
-    expect(restoreHintBanner(EN)).toContain('previous session was Claude Code');
-    expect(restoreResumeBanner(EN, 'abcdef1234')).toContain('resuming the previous Claude Code session · abcdef12');
+    expect(restoreHintBanner(EN, 'claude')).toContain('previous session was Claude Code');
+    expect(restoreResumeBanner(EN, 'claude', 'abcdef1234')).toContain('resuming the previous Claude Code session · abcdef12');
   });
 
   it('o id é cortado em 8 caracteres nos dois idiomas', () => {
-    expect(restoreResumeBanner(PT, 'abcdef1234').endsWith('· abcdef12')).toBe(true);
-    expect(restoreResumeBanner(EN, 'abcdef1234').endsWith('· abcdef12')).toBe(true);
+    expect(restoreResumeBanner(PT, 'claude', 'abcdef1234').endsWith('· abcdef12')).toBe(true);
+    expect(restoreResumeBanner(EN, 'claude', 'abcdef1234').endsWith('· abcdef12')).toBe(true);
   });
 
   it('o singular e o plural do agregado são chaves diferentes', () => {
@@ -154,7 +154,7 @@ describe('restauração — os dois idiomas', () => {
   });
 
   it('o resume que falhou embrulha o motivo do core', () => {
-    expect(resumeFailureMessage(new ApiError('claude not on PATH', 422, 'agent-unavailable'), EN)).toBe(
+    expect(resumeFailureMessage(new ApiError('claude not on PATH', 422, 'agent-unavailable'), EN, 'claude')).toBe(
       "Couldn't resume Claude Code: claude not on PATH",
     );
   });

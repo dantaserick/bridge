@@ -9,17 +9,19 @@
  * O que ele **não** guarda: conteúdo de mensagem. A varredura lê o transcript,
  * soma tokens por dia × modelo × projeto (`cwd`) × origem e joga o resto fora.
  */
+import { stat } from 'node:fs/promises';
 import type {
   Language,
   QuotaSnapshot,
   UsageConfig,
+  UsageAgent,
   UsageLimitWindow,
   UsagePeriodQuery,
   UsageRange,
   UsageReport,
   UsageScanProgress,
 } from '@bridge/shared';
-import { MIN_USAGE_DAY, settleLimits } from '@bridge/shared';
+import { MIN_USAGE_DAY, limitAgent, settleLimits } from '@bridge/shared';
 import type { Db, UsageDailyRow } from '../db.js';
 import type { Logger } from '../log.js';
 import {
@@ -35,6 +37,17 @@ import {
 import { LIMITS_EMIT_MS, limitsChanged, limitsFromRateLimits, sortWindows } from './limits.js';
 import { shouldEmitProgress, startProgress } from './progress.js';
 import { costOf, priceFor, resolvePricing, type PricingTable } from './pricing.js';
+import { antigravityHome } from '../recap.js';
+import {
+  AGY_DEFAULT_MODEL,
+  agyConversationId,
+  agyConversationProjects,
+  agyModelChange,
+  agyPrefixState,
+  listAgyTranscripts,
+  parseAgyUsageLine,
+  type AgyFileState,
+} from './agyTranscripts.js';
 import {
   claudeHome as resolveClaudeHome,
   fingerprint,
@@ -147,6 +160,12 @@ export interface Usage {
    * implementação.
    */
   noteLimits(quota: QuotaSnapshot): UsageLimitWindow[] | undefined;
+  /**
+   * Grava as janelas do `/usage` do Antigravity (0.22.0). Mesmo contrato do
+   * `noteLimits` — devolve a lista INTEIRA (Claude + Antigravity) quando algo
+   * mudou —, mas só substitui as janelas `agy:`.
+   */
+  noteAgyLimits(windows: UsageLimitWindow[]): UsageLimitWindow[] | undefined;
   /** O corpo de `GET /api/usage`. */
   /**
    * Valida uma query de período (`range`/`anchor`/`from`/`to`) contra o hoje
@@ -157,7 +176,7 @@ export interface Usage {
    * O relatório de um período: o recorte cru (`'month'` = o de hoje) ou a
    * query inteira. Query inválida LANÇA — a validação com resposta é `period`.
    */
-  report(request: UsageRange | UsagePeriodQuery, opts?: { tz?: string; now?: number }): UsageReport;
+  report(request: UsageRange | UsagePeriodQuery, opts?: { tz?: string; now?: number; agent?: UsageAgent }): UsageReport;
   /**
    * Encerra: a varredura em voo para no PRÓXIMO arquivo em vez de ir até o
    * fim. Sem isto, o `core.stop()` esperava a varredura inteira do histórico
@@ -210,6 +229,8 @@ export const RESCAN_COOLDOWN_MS = 30 * 1000;
 export function createUsage(opts: UsageOptions): Usage {
   const { db, log } = opts;
   const home = opts.claudeHome ?? resolveClaudeHome();
+  /** Raiz do CLI do Antigravity (0.22.0): os `transcript_full.jsonl` em `brain/` e o `.db` de resumos. */
+  const agyHome = antigravityHome();
   const usageLog = log.child('usage');
   const defaultTz = opts.timeZone ?? processTimeZone();
   const clock = opts.now ?? Date.now;
@@ -254,6 +275,14 @@ export function createUsage(opts: UsageOptions): Usage {
 
   /** Avisa UMA vez por core que um payload trouxe janelas demais (BU-06). */
   let warnedWindowsDropped = false;
+
+  /**
+   * Modelo e contagem de linhas de cada transcript do `agy` (0.22.0). O modelo
+   * vem de uma linha ANTERIOR à resposta (M1) — às vezes de antes do offset —,
+   * então a passada seguinte precisa lembrar onde a anterior parou. Vive em
+   * memória: depois de reiniciar, `agyPrefixState` relê o prefixo uma vez.
+   */
+  const agyFiles = new Map<string, AgyFileState>();
 
   /** O progresso da varredura: `null` até a primeira começar. */
   let progress: UsageScanProgress | null = null;
@@ -347,11 +376,47 @@ export function createUsage(opts: UsageOptions): Usage {
     // A LISTAGEM é assíncrona e cede o event loop a cada 500 entradas
     // (BU-05/R5): era ela, e não a leitura, que segurava o core por 3,78 s
     // numa árvore de 50 000 arquivos — a cada passada do poller.
-    const { files, capped } = await listTranscripts(home, { shouldStop: () => stopped });
+    const { files: claudeFiles, capped } = await listTranscripts(home, { shouldStop: () => stopped });
     if (capped) {
       usageLog.warn('há mais transcrições que o teto da varredura; o excedente ficou de fora desta passada', {
         teto: MAX_TRANSCRIPT_FILES,
       });
+    }
+    // 0.22.0 — os transcripts do `agy` entram na MESMA passada (mesmos
+    // marcadores em `usage_files`, mesmo guarda de concorrência), com a origem
+    // `antigravity` que separa os dois relatórios.
+    const agyPaths = await listAgyTranscripts(agyHome);
+    const files: TranscriptFile[] = [...claudeFiles];
+    for (const path of agyPaths) {
+      try {
+        const info = await stat(path);
+        files.push({ path, size: info.size, mtimeMs: info.mtimeMs, source: 'antigravity' });
+      } catch {
+        // sumiu entre a leitura da pasta e o `stat` — a próxima passada vê.
+      }
+    }
+    /** Projeto de cada conversa do `agy`: o `.db` é aberto UMA vez por passada, e só se houver o que ler. */
+    let agyProjectsOfPass: Map<string, string> | undefined;
+
+    /**
+     * O leitor de linha de um transcript do `agy` a partir de `from`, e o
+     * `commit` que guarda onde ele parou — chamado só depois que o banco
+     * aceitou a gravação (falhou, a passada seguinte recomeça do mesmo estado).
+     */
+    async function agyReader(path: string, from: number): Promise<{ parse: (line: string) => UsageEntry | undefined; commit: () => void }> {
+      agyProjectsOfPass ??= agyConversationProjects(agyHome);
+      const known = from === 0 ? undefined : agyFiles.get(path);
+      let { model, lines } = known ?? (from === 0 ? { model: AGY_DEFAULT_MODEL, lines: 0 } : await agyPrefixState(path, from));
+      const conversationId = agyConversationId(path);
+      const project = agyProjectsOfPass.get(conversationId) ?? '';
+      return {
+        parse(line) {
+          const index = lines++;
+          model = agyModelChange(line) ?? model;
+          return parseAgyUsageLine(line, index, { conversationId, project, model });
+        },
+        commit: () => agyFiles.set(path, { model, lines }),
+      };
     }
     const touched = new Set<string>();
     let filesScanned = 0;
@@ -438,7 +503,11 @@ export function createUsage(opts: UsageOptions): Usage {
       }
     }
 
-    const result = await scanTranscript(file.path, { from, lastKey });
+    const agy = file.source === 'antigravity' ? await agyReader(file.path, from) : undefined;
+    // No `agy` a chave é posicional e o offset nunca relê uma linha: o
+    // `lastKey` (o dedupe do streaming do Claude) não se aplica, e uma chave
+    // reconstruída depois de reiniciar poderia colidir com ele por acaso.
+    const result = await scanTranscript(file.path, agy ? { from, parseLine: agy.parse } : { from, lastKey });
     filesScanned += 1;
     if (result.truncated) more = true;
     // BU-01/R1: UMA linha do arquivo passou do teto e foi pulada. O aviso sai
@@ -475,6 +544,7 @@ export function createUsage(opts: UsageOptions): Usage {
       usageLog.warn('falhou ao gravar o consumo de um transcript', { path: file.path, err });
       return;
     }
+    agy?.commit();
     for (const day of days) touched.add(day);
     await yieldToLoop();
   }
@@ -523,6 +593,7 @@ export function createUsage(opts: UsageOptions): Usage {
   /** Zera e relê. Só entra aqui quem já é dono do guarda. */
   async function rebuild(): Promise<ScanResult> {
     db.usage.reset();
+    agyFiles.clear();
     reloadPricing();
     return runScan(true);
   }
@@ -626,11 +697,30 @@ export function createUsage(opts: UsageOptions): Usage {
       });
     }
     if (quota.rateLimits.length === 0) return undefined;
-    const next = limitsFromRateLimits(quota.rateLimits, quota.at, opts.language());
-    if (!limitsChanged(lastLimits, next)) return undefined;
+    return replaceAgentLimits('claude', limitsFromRateLimits(quota.rateLimits, quota.at, opts.language()));
+  }
+
+  function noteAgyLimits(windows: UsageLimitWindow[]): UsageLimitWindow[] | undefined {
+    // Lista vazia (`agy` sem bucket válido) segue a regra do Claude: a última
+    // foto fica, em vez de o painel perder as barras por uma leitura ruim.
+    if (windows.length === 0) return undefined;
+    return replaceAgentLimits('antigravity', windows);
+  }
+
+  /**
+   * 0.22.0 — duas fontes de janela no mesmo `lastLimits`: a statusline do
+   * Claude e o `/usage` do Antigravity chegam em horas diferentes, e cada uma
+   * só troca as janelas do próprio agente (no banco também: `setLimits` apaga
+   * por agente). O emitido é a lista INTEIRA, porque o `usage.changed
+   * { limits }` substitui o estado da UI.
+   */
+  function replaceAgentLimits(agent: UsageAgent, next: UsageLimitWindow[]): UsageLimitWindow[] | undefined {
+    const others = lastLimits.filter((w) => limitAgent(w) !== agent);
+    const previous = lastLimits.filter((w) => limitAgent(w) === agent);
+    if (!limitsChanged(previous, next)) return undefined;
     db.usage.setLimits(next);
-    lastLimits = next;
-    return emitLimits(next);
+    lastLimits = sortWindows([...others, ...next]);
+    return emitLimits(lastLimits);
   }
 
   /** O dia LOCAL de hoje no fuso pedido — a âncora default e o teto dos períodos. */
@@ -656,8 +746,14 @@ export function createUsage(opts: UsageOptions): Usage {
    * antes e responde 400; chegar com lixo direto no serviço é bug, e um
    * relatório silenciosamente "de hoje" no lugar do pedido esconderia o bug.
    */
-  function report(request: UsageRange | UsagePeriodQuery, reportOpts: { tz?: string; now?: number } = {}): UsageReport {
+  function report(
+    request: UsageRange | UsagePeriodQuery,
+    reportOpts: { tz?: string; now?: number; agent?: UsageAgent } = {},
+  ): UsageReport {
     const tz = reportOpts.tz ?? defaultTz;
+    // 0.22.0 — um relatório por agente; sem `agent` é o do Claude, como antes.
+    const agent = reportOpts.agent ?? 'claude';
+    const agy = agent === 'antigravity';
     const now = reportOpts.now ?? clock();
     const today = todayIn(tz, now);
     const resolved = resolvePeriod(typeof request === 'string' ? { range: request } : request, today);
@@ -674,7 +770,10 @@ export function createUsage(opts: UsageOptions): Usage {
     const all = db.usage.daily(from, to);
     const rows = all.filter((row) => row.day >= bounds.from && row.day <= bounds.to);
 
-    const summary = summarize({ rows, chartRows: all, chart, pricing, lang: opts.language() });
+    // O `agy` não tem preço: tabela VAZIA (custo `null`, nunca um preço do
+    // Claude casando por acaso com o nome de um modelo) e nenhum aviso — a
+    // falta de preço é do agente inteiro, não de um modelo.
+    const summary = summarize({ rows, chartRows: all, chart, pricing: agy ? {} : pricing, lang: opts.language(), agent });
     return {
       range: bounds.range,
       ...(bounds.anchor !== undefined ? { anchor: bounds.anchor } : {}),
@@ -689,11 +788,18 @@ export function createUsage(opts: UsageOptions): Usage {
       byDay: summary.byDay,
       byModel: summary.byModel,
       byProject: summary.byProject,
-      limits: limits(),
-      pricingWarnings: [...warnings, ...summary.pricingWarnings],
+      // Só as janelas DESTE agente: o `bridge usage` não
+      // conhece agente e imprimiria as `agy:` como "5h"/"semana" do Claude. A
+      // faixa da sidebar lê as duas fontes pelo `/api/usage/limits`.
+      limits: limits().filter((w) => limitAgent(w) === agent),
+      pricingWarnings: agy ? [] : [...warnings, ...summary.pricingWarnings],
       pricingAsOf: asOf,
+      agent,
+      agentHome: agy ? agyHome : home,
       claudeHome: home,
-      scannedFiles: db.usage.fileCount(),
+      // Só os arquivos do agente pedido: a aba do Antigravity dizendo "N
+      // arquivos lidos" com os N do Claude esconderia que o `agy` não tem nada.
+      scannedFiles: db.usage.fileCount(agy ? agyHome : home),
       scanning: progress,
     };
   }
@@ -710,6 +816,7 @@ export function createUsage(opts: UsageOptions): Usage {
     rescanning: () => pendingRebuild !== undefined,
     limits,
     noteLimits,
+    noteAgyLimits,
     period,
     report,
     stop(): void {

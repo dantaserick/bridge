@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 import {
   composeRecapPrompt,
   recapActionLabel,
+  recapActionTitle,
   recapBannerText,
   recapDismissLabel,
   recapFailureMessage,
@@ -155,14 +156,27 @@ describe('o que vai pro PTY', () => {
   });
 
   it('as frases da faixa não são placeholders', () => {
-    expect(recapBannerText(PT)).toContain('não foi retomada');
+    expect(recapBannerText(PT, 'claude')).toContain('não foi retomada');
     expect(recapActionLabel(PT)).toBe('Reabrir com contexto');
     expect(recapDismissLabel(PT)).toBe('Ignorar');
   });
 
   it('as linhas de status dizem o que aconteceu', () => {
-    expect(recapSentMessage(120, PT)).toContain('120');
+    expect(recapSentMessage(120, PT, 'claude')).toContain('120');
     expect(recapFailureMessage(new Error('transcript sumiu'), PT)).toContain('transcript sumiu');
+  });
+});
+
+describe('recap — texto ciente do agente', () => {
+  it('faixa, título do botão e status do Antigravity citam o Antigravity', () => {
+    for (const texto of [recapBannerText(PT, 'antigravity'), recapActionTitle(PT, 'antigravity'), recapSentMessage(120, PT, 'antigravity')]) {
+      expect(texto).toContain('Antigravity');
+      expect(texto).not.toContain('Claude');
+    }
+  });
+
+  it('Claude continua dizendo Claude Code', () => {
+    expect(recapSentMessage(120, PT, 'claude')).toBe('Resumo da conversa anterior enviado ao Claude Code (120 caracteres).');
   });
 });
 

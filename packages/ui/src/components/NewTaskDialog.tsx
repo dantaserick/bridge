@@ -1,4 +1,4 @@
-import type { Repo } from '@bridge/shared';
+import type { MessageKey, Repo } from '@bridge/shared';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api.js';
 import { getBridge } from '../bridge.js';
@@ -9,15 +9,22 @@ import {
   repoDetectLine,
   repoFromDetect,
   submitTask,
+  TASK_AGENTS,
   taskErrorMessage,
 } from '../newTask.js';
-import type { CreatedTask, DetectedRepo, TaskDraft } from '../newTask.js';
+import type { CreatedTask, DetectedRepo, TaskAgentId, TaskDraft } from '../newTask.js';
+
+/** O nome de cada agente no seletor — chave literal por id, pro guarda do catálogo enxergar. */
+const AGENT_LABEL_KEYS: Record<TaskAgentId, MessageKey> = {
+  claude: 'dialog.task.agente.claude',
+  antigravity: 'dialog.task.agente.antigravity',
+};
 
 interface Props {
   onClose: () => void;
   onCreated: (created: CreatedTask) => void;
   /**
-   * Aviso DEPOIS de a tarefa existir (o Claude não subiu): vai pra faixa de
+   * Aviso DEPOIS de a tarefa existir (o agente não subiu): vai pra faixa de
    * status, como no diálogo de workspace — o diálogo fecha do mesmo jeito.
    */
   onWarn: (message: string) => void;
@@ -47,7 +54,7 @@ const PICKED = '__picked__';
 
 /**
  * Diálogo de `Ctrl+Shift+Alt+N` e do botão "Nova tarefa" (spec §7): repo,
- * nome (com preview do branch que vai nascer), base e "Subir Claude Code".
+ * nome (com preview do branch que vai nascer), base, "Subir um agente" e o seletor de agente.
  * Quem cria worktree, branch e workspace é o core — aqui só se monta o pedido.
  */
 export function NewTaskDialog({ onClose, onCreated, onWarn, beginCreating }: Props): JSX.Element {
@@ -59,6 +66,9 @@ export function NewTaskDialog({ onClose, onCreated, onWarn, beginCreating }: Pro
   const [name, setName] = useState('');
   const [base, setBase] = useState('');
   const [agent, setAgent] = useState(true);
+  // Padrão Claude Code: é o agente de sempre, e quem não mexe no seletor
+  // cria a tarefa exatamente como antes do seletor de agente.
+  const [agentId, setAgentId] = useState<TaskAgentId>('claude');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | undefined>();
   const nameRef = useRef<HTMLInputElement | null>(null);
@@ -69,6 +79,7 @@ export function NewTaskDialog({ onClose, onCreated, onWarn, beginCreating }: Pro
     name,
     base,
     agent,
+    agentId,
   };
   const preview = branchPreview(name, lang);
 
@@ -152,7 +163,7 @@ export function NewTaskDialog({ onClose, onCreated, onWarn, beginCreating }: Pro
     try {
       const { created, warning } = await submitTask(api, draft, lang);
       // A tarefa EXISTE mesmo sem o agente: o core devolve 201 sem `session`
-      // quando o Claude não sobe, e não desfaz o worktree. Reabrir o diálogo
+      // quando o agente não sobe, e não desfaz o worktree. Reabrir o diálogo
       // criaria uma segunda tarefa — então fecha e o aviso vai pro rodapé.
       if (warning) onWarn(warning);
       onCreated(created);
@@ -256,6 +267,25 @@ export function NewTaskDialog({ onClose, onCreated, onWarn, beginCreating }: Pro
           <input type="checkbox" checked={agent} onChange={(ev) => setAgent(ev.target.checked)} />
           <span>{t('dialog.task.subirClaude')}</span>
         </label>
+
+        {/* Só com "subir agente" marcado: desmarcado, escolher agente não muda nada. */}
+        {agent && (
+          <div className="dialog-field">
+            <label htmlFor="task-agent">{t('dialog.task.agente')}</label>
+            <select
+              id="task-agent"
+              className="field"
+              value={agentId}
+              onChange={(ev) => setAgentId(ev.target.value as TaskAgentId)}
+            >
+              {TASK_AGENTS.map((id) => (
+                <option key={id} value={id}>
+                  {t(AGENT_LABEL_KEYS[id])}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
 
         {error && <div className="error-line">{error}</div>}
 

@@ -1,4 +1,4 @@
-import type { UsageLimitWindow } from '@bridge/shared';
+import type { UsageAgent, UsageLimitWindow } from '@bridge/shared';
 import { useLang } from '../../i18n.js';
 import { limitRows } from '../../usageModel.js';
 
@@ -14,11 +14,28 @@ import { limitRows } from '../../usageModel.js';
  * desenha nada: duas barras zeradas leriam como cota intacta. Quem explica o
  * estado é o painel "Uso", que tem espaço pra frase inteira.
  */
-export function SidebarLimits({ limits, now }: { limits: readonly UsageLimitWindow[]; now: number }): JSX.Element | null {
+export function SidebarLimits({
+  agent,
+  limits,
+  now,
+  title,
+}: {
+  /** De quem são as barras (`data-agent`): com as duas faixas na tela, é o que as distingue. */
+  agent: UsageAgent;
+  limits: readonly UsageLimitWindow[];
+  now: number;
+  /** Rótulo acima das barras — a faixa do Antigravity diz de quem e de qual grupo. */
+  title?: string;
+}): JSX.Element | null {
   const lang = useLang();
   if (limits.length === 0) return null;
   return (
-    <div className="sidebar-limits">
+    <div className="sidebar-limits" data-agent={agent}>
+      {title !== undefined && (
+        <span className="sidebar-limits-title" title={title}>
+          {title}
+        </span>
+      )}
       {limitRows(limits, lang, now).map((row) => (
         // `title` com a frase inteira: em 200 px o reset some por consulta de
         // contêiner, e o dado não pode sumir junto.

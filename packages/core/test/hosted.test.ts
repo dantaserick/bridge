@@ -17,6 +17,7 @@ import { describe, expect, it } from 'vitest';
 import {
   CLAUDECODE_ENV,
   HOSTED_BIN_ENV,
+  HOSTED_BIN_MISSING,
   WSL_HOSTED_SHELL_COMMAND,
   hostedBinDir,
   hostedFiles,
@@ -110,12 +111,16 @@ describe('hostedFiles — Windows (pwsh, PowerShell, Git Bash)', () => {
     expect(cmd).toBeDefined();
     expect(cmd!.content).toBe(
       '@echo off\r\n' +
+        `if not defined BRIDGE_CLAUDE_BIN >&2 echo ${HOSTED_BIN_MISSING}\r\n` +
+        'if not defined BRIDGE_CLAUDE_BIN exit /b 1\r\n' +
         'if defined CLAUDECODE "%BRIDGE_CLAUDE_BIN%" %*\r\n' +
         'if defined CLAUDECODE exit /b\r\n' +
         '"%BRIDGE_CLAUDE_BIN%" --settings "%~dp0..\\settings.json" %*\r\n',
     );
     expect(cmd!.content).toBe(
       '@echo off\r\n' +
+        `if not defined ${HOSTED_BIN_ENV} >&2 echo ${HOSTED_BIN_MISSING}\r\n` +
+        `if not defined ${HOSTED_BIN_ENV} exit /b 1\r\n` +
         `if defined ${CLAUDECODE_ENV} "%${HOSTED_BIN_ENV}%" %*\r\n` +
         `if defined ${CLAUDECODE_ENV} exit /b\r\n` +
         `"%${HOSTED_BIN_ENV}%" --settings "%~dp0..\\settings.json" %*\r\n`,
@@ -124,6 +129,13 @@ describe('hostedFiles — Windows (pwsh, PowerShell, Git Bash)', () => {
     // parênteses o cmd.exe expande o `%ERRORLEVEL%` na LEITURA do bloco, antes
     // de o claude rodar, e o wrapper devolveria o código de saída anterior.
     expect(cmd!.content).not.toContain('%ERRORLEVEL%');
+    // A mensagem de variável sumida vai crua pro `echo`: nada que o cmd.exe
+    // leia como operador (`&|<>()^%`) — e ela nomeia a variável e a saída
+    // (shell novo pelo Bridge), o que o `"" não é reconhecido` do cmd.exe não
+    // diz.
+    expect(HOSTED_BIN_MISSING).not.toMatch(/[&|<>()^%]/);
+    expect(HOSTED_BIN_MISSING).toContain(HOSTED_BIN_ENV);
+    expect(HOSTED_BIN_MISSING).toContain('new shell');
     // Nem acento, nem qualquer byte fora do ASCII: não há codepage pra errar.
     expect(/^[\x20-\x7e\r\n]*$/.test(cmd!.content)).toBe(true);
     // TODA quebra é CRLF: um `\n` solo num .cmd é lido como parte do comando.
@@ -475,6 +487,19 @@ describe('a guarda de aninhamento executada de verdade', () => {
       expect(aninhado.stdout).toContain('--version');
       // Sem `%ERRORLEVEL%` expandido cedo: o 7 do claude falso é o 7 do wrapper.
       expect(aninhado.status).toBe(7);
+
+      // Variável apagada dentro do shell (`set BRIDGE_CLAUDE_BIN=`): o wrapper
+      // diz o que houve no stderr e sai com 1 sem chamar o claude — nos dois
+      // estados do CLAUDECODE. Tira também a herdada: o vitest pode estar
+      // rodando dentro de uma sessão do próprio Bridge.
+      for (const nested of [false, true]) {
+        const env = envSemClaudecode(nested ? { [CLAUDECODE_ENV]: '1' } : {});
+        for (const k of Object.keys(env)) if (k.toUpperCase() === HOSTED_BIN_ENV) delete env[k];
+        const sumida = spawnSync(comspec, ['/c', wrapper.path, '--version'], { encoding: 'utf8', timeout: 20000, env });
+        expect(sumida.stderr.trim()).toBe(HOSTED_BIN_MISSING);
+        expect(sumida.stdout).not.toContain('ARGV');
+        expect(sumida.status).toBe(1);
+      }
     },
     30000,
   );
@@ -543,11 +568,21 @@ describe('hostedTargetFrom', () => {
 });
 
 describe('resolveHostedTarget', () => {
-  it('devolve um caminho absoluto de .cmd, ou nada (máquina sem claude)', () => {
+  it('devolve um caminho absoluto de .cmd ou .exe, ou nada (máquina sem claude)', () => {
     const found = resolveHostedTarget();
     if (found === undefined) return;
     expect(isAbsolute(found.cmd)).toBe(true);
-    expect(found.cmd.toLowerCase().endsWith('.cmd')).toBe(true);
+    expect(found.cmd).toMatch(/\.(cmd|exe)$/i);
+  });
+});
+
+describe('hostedTargetFrom — instalador nativo', () => {
+  it('claude.exe vira alvo sem shim POSIX: o Git Bash executa o .exe direto', () => {
+    const dir = tmpDir('bridge-hosted-');
+    const local = join(dir, '.local', 'bin');
+    mkdirSync(local, { recursive: true });
+    writeFileSync(join(local, 'claude.exe'), '');
+    expect(hostedTargetFrom(join(local, 'claude.exe'))).toEqual({ cmd: join(local, 'claude.exe') });
   });
 });
 

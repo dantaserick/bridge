@@ -55,7 +55,7 @@ function fakeCtx(sessionResponse?: unknown): { ctx: Ctx; calls: Call[] } {
   } as unknown as Client;
   // Idioma FIXO no teste (spec §13): a suíte não pode depender da locale da
   // máquina que a roda — numa máquina em inglês estas asserções falhariam.
-  return { ctx: { client, env: {}, lang: 'pt-BR', showCost: true }, calls };
+  return { ctx: { client, env: {}, lang: 'pt-BR', showCost: true, json: false }, calls };
 }
 
 describe('bridge new --env', () => {

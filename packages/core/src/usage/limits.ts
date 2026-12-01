@@ -13,7 +13,7 @@
  * rótulo legível em vez de sumir com ela — por isso `windowLabel` deriva o
  * texto da CHAVE e a ordenação só privilegia as duas conhecidas.
  */
-import { sanitizeDisplay, t, type Language, type MessageKey, type RateLimitWindow, type UsageLimitWindow } from '@bridge/shared';
+import { AGY_WINDOW_PREFIX, sanitizeDisplay, t, type Language, type MessageKey, type RateLimitWindow, type UsageLimitWindow } from '@bridge/shared';
 
 /**
  * Rótulo curto em pt-BR a partir da chave crua: `five_hour` → `5h`,
@@ -23,6 +23,14 @@ import { sanitizeDisplay, t, type Language, type MessageKey, type RateLimitWindo
  * que a pessoa vai encontrar se procurar a documentação do Claude Code.
  */
 export function windowLabel(window: string, lang: Language): string {
+  // Antigravity (0.22.0): a chave é `agy:<bucket.id>` e o id termina na janela
+  // (`gemini-5h`, `3p-weekly`). Quem lê do BANCO só tem a chave, por isso o
+  // rótulo sai do sufixo, e não do `bucket.window`, que não é persistido.
+  if (window.startsWith(AGY_WINDOW_PREFIX)) {
+    if (window.endsWith('-5h')) return t(lang, 'core.uso.janela.cincoHoras');
+    if (window.endsWith('-weekly')) return t(lang, 'core.uso.janela.semana');
+    return sanitizeDisplay(window.slice(AGY_WINDOW_PREFIX.length), 64);
+  }
   if (window === 'five_hour') return t(lang, 'core.uso.janela.cincoHoras');
   if (window === 'seven_day') return t(lang, 'core.uso.janela.semana');
   // A chave já chega limpa de `quotaFromPayload` (BU-04/BU-06); a limpeza aqui
@@ -40,8 +48,20 @@ export function windowRank(window: string): number {
   return 4;
 }
 
+/**
+ * As do Claude pela regra acima; as do Antigravity (`agy:`) depois delas, na
+ * ordem em que chegaram — que é a ordem do `/usage` (Gemini Models → Claude
+ * and GPT → Argon), não a alfabética. O `sort` é estável, então o empate entre
+ * duas `agy:` preserva a entrada: o parse devolve na ordem do payload e o
+ * banco lê com `ORDER BY ord`, a posição gravada no `setLimits`.
+ */
 export function sortWindows<T extends { window: string }>(windows: T[]): T[] {
-  return [...windows].sort((a, b) => windowRank(a.window) - windowRank(b.window) || a.window.localeCompare(b.window));
+  return [...windows].sort((a, b) => {
+    const agyA = a.window.startsWith(AGY_WINDOW_PREFIX);
+    const agyB = b.window.startsWith(AGY_WINDOW_PREFIX);
+    if (agyA || agyB) return Number(agyA) - Number(agyB);
+    return windowRank(a.window) - windowRank(b.window) || a.window.localeCompare(b.window);
+  });
 }
 
 /**

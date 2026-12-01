@@ -82,6 +82,11 @@
      limite de USO, que é o outro limite e é seu. */
   --ring-server-limited: #e08c3a;
   --ring-exited: transparent;
+  /* A marca do agente antes do anel. Laranja do Claude e
+     azul do Antigravity: as cores das próprias marcas, pra o olho reconhecer
+     sem ler. Só existe tema escuro, então não há variante clara. */
+  --agent-claude: #d97757;
+  --agent-antigravity: #4c8df6;
 
   --tabs-height: 36px;
   --pane-header-height: 26px;
@@ -202,6 +207,22 @@ kbd {
   height: 8px;
   border-radius: 50%;
   box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.35);
+}
+
+.agent-mark {
+  flex: 0 0 12px;
+  display: block;
+  /* Cola a marca no anel (o `gap` das linhas é 8-10px): os dois se leem como
+     um par — quem é e como está —, separado do rótulo. */
+  margin-right: -4px;
+}
+
+.agent-mark.claude {
+  color: var(--agent-claude);
+}
+
+.agent-mark.antigravity {
+  color: var(--agent-antigravity);
 }
 
 .ring.strip {
@@ -901,6 +922,11 @@ kbd {
   padding-top: 10px;
 }
 
+/* Grupo "Sem repositório" sem cabeçalho: o respiro que o cabeçalho dava. */
+.repo-group + .repo-group.loose {
+  padding-top: 10px;
+}
+
 /*
  * NADA de `transform`, `filter`, `perspective`, `backdrop-filter` nem
  * `will-change` em `.sidebar-body` nem daqui pra baixo (`.workspace`,
@@ -1197,7 +1223,11 @@ kbd {
 }
 
 .session-label {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .session-detail {
@@ -1374,6 +1404,11 @@ kbd {
 
 .notification-row .ring {
   margin-top: 5px;
+}
+
+/* A marca (12px) centrada no mesmo eixo do anel (8px + 5px). */
+.notification-row .agent-mark {
+  margin-top: 3px;
 }
 
 .notification-row.kind-needs-input:not(.read) {
@@ -2289,6 +2324,13 @@ kbd {
 
 /* Sem limites vivos (conta de API key): um cartão chato no lugar da grade, com
    a frase colada no rótulo. */
+/* Antigravity: o título do grupo de cota ocupa a linha inteira da grade, acima
+   dos cartões dele. */
+.usage-limit-group {
+  grid-column: 1 / -1;
+  margin-bottom: -4px;
+}
+
 .limit-card.flat {
   grid-column: 1 / -1;
   display: flex;
@@ -2674,6 +2716,28 @@ kbd {
   width: 76px;
 }
 
+/* Antigravity: "Cota" = nome do grupo + a barra 5 h dele, numa linha só. */
+.col-quota {
+  width: 168px;
+}
+
+.usage-quota {
+  padding-right: 12px;
+}
+
+.usage-quota-group {
+  display: block;
+  font-size: var(--size-ui-tiny);
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.usage-quota-track {
+  margin-top: 2px;
+}
+
 /* Barra de participação: comparação por comprimento, sem gastar uma coluna de
    porcentagem que ninguém soma de cabeça. A linha "outros" não tem barra — ela
    é um saco de projetos, não um projeto com participação própria. */
@@ -2781,6 +2845,14 @@ kbd {
   border-bottom: 1px solid var(--border);
   container-type: inline-size;
   container-name: limits;
+}
+
+.sidebar-limits-title {
+  font-size: var(--size-ui-tiny);
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .limit-row {

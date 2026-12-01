@@ -154,6 +154,7 @@ describe('menuItems', () => {
     // destacado, pasta sumida, base deduzida) está em `menu.test.ts`.
     expect(menuItems(ws('ws-1'), PT).map((i) => i.action)).toEqual([
       'newClaude',
+      'newAntigravity',
       'newShell',
       'diff',
       'merge',
@@ -167,7 +168,7 @@ describe('menuItems', () => {
   });
 
   it('workspace comum não oferece diff, merge nem remoção de worktree', () => {
-    expect(menuItems(ws('ws-1', false), PT).map((i) => i.action)).toEqual(['newClaude', 'newShell', 'crossAccess', 'explorer', 'close']);
+    expect(menuItems(ws('ws-1', false), PT).map((i) => i.action)).toEqual(['newClaude', 'newAntigravity', 'newShell', 'crossAccess', 'explorer', 'close']);
   });
 
   it('Esc e escolher um item devolvem o foco pro "⋯"', () => {

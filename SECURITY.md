@@ -17,11 +17,11 @@ rulings) stay out of the public repository, like those of the other phases.
 
 Bridge doesn't keep old versions maintained in parallel: the fix ships in
 the next version, and the only supported line is the **latest** (today,
-0.15.0).
+0.22.2).
 
 ## Threat model
 
-Six attackers considered, each with a concrete path to Bridge:
+Seven attackers considered, each with a concrete path to Bridge:
 
 - **A1 — hostile output from a terminal process.** An agent or a `cat` of
   any file printing OSC sequences: title, notification, text that the UI
@@ -45,6 +45,11 @@ Six attackers considered, each with a concrete path to Bridge:
   pointing outside the tree, millions of files. The usage monitor (0.10.0)
   reads these files on its own, every 60 s, without anyone asking — it's
   the only Bridge surface that works on content you didn't type.
+- **A7 — the second agent's hooks (Antigravity).** `agy` reads one GLOBAL
+  `hooks.json` that Bridge writes in `~/.gemini`, calls the same shim with
+  whatever payload it wants, and can be started outside Bridge or by another
+  agent's shell: a hook that reaches the wrong session, a payload of the wrong
+  agent's format, a model's text reaching a terminal.
 
 **What's declaredly OUT of scope:**
 
@@ -75,8 +80,14 @@ normalized one, and any `%2F`, `%5C`, or `\` in the path is **400** before
 any decision — an encoded separator doesn't exist in any legitimate
 client. A request-target that doesn't start with `/` (absolute form,
 `CONNECT`, `OPTIONS *`) is **400** before classification: that's where auth
-was breached in the re-review. `Origin` outside loopback is refused, and
-`/hooks/*` always requires the token.
+was breached in the re-review. On `/api` and `/ws` an `Origin` is
+**pinned** to the UI's own: `http://127.0.0.1:<bound port>` or
+`http://localhost:<bound port>`, plus the Vite dev server
+(`http://127.0.0.1:5173`) only when there is one — a core without
+`BRIDGE_UI_DIR` (`dev:core`) or with `BRIDGE_DEV=1` (`dev:app`). Any other
+origin, **including loopback on another port**, is **403** even with the right
+token. A request with no `Origin` (CLI, hook shim, the Electron main process)
+is authenticated by the token alone. `/hooks/*` always requires the token.
 
 **Ids by regex.** `sessionId`, hook event, `resume`, and ref names go
 through strict input regex (`^[A-Za-z0-9_-]{1,64}$` for ids,
@@ -330,6 +341,54 @@ the transcripts folder and click **Rescan transcripts** (`POST
 /api/usage/rescan`), or simply delete `bridge.db` — it's derived, and
 Bridge rebuilds it.
 
+**Antigravity (A7), 0.22.2.** A second agent shares the shim and the hook
+route, and three things change the surface. (1) **A global config file is
+written.** `agy` has no per-session settings, so `ensureAntigravityBridgeHooks`
+writes `~/.gemini/config/hooks.json` (only the `bridge` key; other keys
+preserved; atomic `tmp` + rename; an unparsable file is copied to
+`hooks.json.bridge-bak` before being replaced, a file that exists but can't be
+read is left untouched with nothing written, and the warning is logged) and a
+`bridge-hook.cmd` beside it whose only content is the two lines
+`@setlocal DisableDelayedExpansion` and `@"<node>" "<shim>" @env %1`, with
+`%` doubled. The stored `command` carries no quotes (`cmd /c` strips the
+outer pair of a four-quote line) and names the wrapper by absolute path, or
+`.\bridge-hook.cmd` when the path has whitespace or a `cmd` metacharacter. Tests never touch the real `~/.gemini`/`~/.claude`
+(`BRIDGE_GEMINI_CONFIG_DIR`, `BRIDGE_CLAUDE_CONFIG_DIR` and
+`BRIDGE_ANTIGRAVITY_HOME` point at temp dirs in `vitest.config.ts`). (2) **The
+session id comes from the environment.** The `@env` token makes the shim read
+`BRIDGE_SESSION`, which every PTY of Bridge exports; an `agy` started outside
+Bridge has none and gets the neutral answer with no network call. The hook
+route checks the payload's FORMAT against the session's agent (`session_id` =
+Claude, `conversationId` = Antigravity, validated by the same
+`AGENT_SESSION_ID` regex before it can become `--conversation <id>` on an
+argv) and answers `{}` to anything else — a child `agy -p` spawned from a
+Claude's Bash cannot overwrite the Claude's resume id, transcript path or
+state. A hosted shell swaps agent only on the other agent's start event and
+only while idle. (3) **Scope guard.** `write_to_file`, `replace_file_content`
+and `multi_replace_file_content` resolve `TargetFile` like Claude's tools and
+are refused with `{ "decision": "deny", "reason" }`; the refusal text is the
+same `scopeDenyReason`. The `PreToolUse` answer of the shim is
+`{"decision":"ask"}` (`agy` reads `{}` there as "denied"): the decision goes
+back to `agy`'s own policy, and the shim never answers `allow` by default —
+that would skip the owner's approval. The "Run this command?" dialog fires no
+hook, so the core only RECOGNIZES it from the screen (the command announced
+by the `PreToolUse` must match the screen line by line) and marks the session
+as waiting; Bridge never types an answer into it. With `--agent` and no
+explicit target, `bridge ask` only reuses a reviewer session it opened itself
+(`tag: 'bridge-ask'`; never a hosted shell, whose Antigravity mark outlives
+the `agy` — typing model text into a bare PowerShell was caught in review) or
+opens a new one. An explicit `--session <id>` (or a leading `sess_…` id) is
+used as given: the request is typed into that session, which may be one you
+opened yourself or a shell hosting an agent (a plain shell is refused with
+`422`). It prints the other agent's reply through
+`sanitizeDisplay` line by line — model text reaching a terminal — and the
+`bridge-peer-review` skill written into both agents contains only the command
+lines and no path from this machine. The usage probe runs `agy` with a fixed
+argument list (`-p /usage --output-format json`), every `BRIDGE_*` variable
+stripped from its environment (so its hooks never count as a Bridge session),
+a 25 s ceiling and a 256 KiB stdout cap, and sanitizes the group names it
+reads before they reach the screen.
+
 **Installer (A5).** The install path chosen by the user is no longer
 interpolated raw into the PowerShell line: the single quote is doubled
 beforehand (`WordReplace` in `installer.nsh`), and the rule lives as a
@@ -371,10 +430,11 @@ the tool.
    once. The audit measured that the token doesn't leak: Fastify starts
    with `logger: false`, no log call carries a URL or token, and the
    channel is loopback with no proxy.
-6. **`LOOPBACK_ORIGIN` accepts any loopback port.** A page served by you
-   yourself at `http://127.0.0.1:<another port>` passes the origin check —
-   but it still needs the **token**, which it doesn't have. The regex is
-   anchored (`http://localhost.evil.com` is rejected).
+6. **In dev, the Vite port is trusted as the UI's origin.** The origin pin
+   (above) closed the old "any loopback port" gap, but in dev
+   (`dev:core`/`BRIDGE_DEV=1`) whatever owns `127.0.0.1:5173` passes the
+   origin check — and it still needs the **token**, which it doesn't have.
+   The installed app never trusts that port.
 7. **Token in `localStorage` in web dev mode.** In Electron — which is
    the product — the token comes through `preload` and never touches
    `localStorage` or the URL. This only applies to someone running the UI

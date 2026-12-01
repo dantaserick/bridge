@@ -602,6 +602,7 @@ const KEY_ACTION_KEYS: Record<KeyAction, MessageKey> = {
   'notifications.jump': 'settings.atalhos.acao.notificacoesPular',
   'notifications.panel': 'settings.atalhos.acao.notificacoesPainel',
   'agent.claude': 'settings.atalhos.acao.agenteClaude',
+  'agent.antigravity': 'settings.atalhos.acao.antigravity',
   'sidebar.toggle': 'settings.atalhos.acao.sidebarAlternar',
   'settings.open': 'settings.atalhos.acao.configuracoesAbrir',
   'usage.open': 'settings.atalhos.acao.usoAbrir',

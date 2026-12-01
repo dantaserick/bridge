@@ -1,7 +1,8 @@
-import type { Pane as PaneModel, Session } from '@bridge/shared';
+import type { AgentId, Keybindings, Pane as PaneModel, Session } from '@bridge/shared';
 import { useEffect, useRef } from 'react';
 import { useLang, useT } from '../i18n.js';
-import { emptyPaneActions, paneDetail } from '../paneModel.js';
+import { emptyPaneActions, exitAgentHint, paneDetail, paneQueueText } from '../paneModel.js';
+import type { EmptyPaneActionId } from '../paneModel.js';
 import type { SplitMenuAction } from '../paneModel.js';
 import {
   recapActionLabel,
@@ -32,8 +33,8 @@ interface Props {
   onDismissBanner?: () => void;
   onFocus: () => void;
   onOpenShell: () => void;
-  /** Botão "Abrir Claude Code" do painel vazio — sobe o agente AQUI. */
-  onOpenClaude: () => void;
+  /** Botões "Abrir Claude Code"/"Abrir Antigravity" do painel vazio — sobem o agente AQUI. */
+  onOpenAgent: (agent: AgentId) => void;
   /** ✕ do cabeçalho e botão "Fechar painel" (`Ctrl+Shift+X`). */
   onClose: () => void;
   /**
@@ -49,6 +50,13 @@ interface Props {
    * até a sessão aparecer, e o `closePane` recusa fechar nessa janela.
    */
   creating?: boolean;
+  /**
+   * Posição do agente ENFILEIRADO deste painel no escalonador,
+   * já resolvida pelo `paneQueuePosition`. Com ela o painel vazio diz
+   * "na fila do escalonador (posição N)" em vez de parecer abandonado, e
+   * shell/Claude Code (botões e Enter) saem do ar — o core recusaria com 409.
+   */
+  queuePosition?: number;
   /**
    * Fonte do terminal, vinda de `config.terminal` (diálogo de configurações).
    * Repassada crua pro `Terminal`, que resolve ausência/valor fora da faixa em
@@ -70,6 +78,8 @@ interface Props {
   onDismissRecap?: () => void;
   /** O "Reabrir com contexto" deste painel está em voo (dois pedidos ao core). */
   recapBusy?: boolean;
+  /** A tabela de atalhos de agora — a faixa de painel encerrado mostra a tecla do agente dele. */
+  keybindings?: Partial<Keybindings>;
 }
 
 function shortCwd(cwd: string): string {
@@ -79,9 +89,10 @@ function shortCwd(cwd: string): string {
 
 interface EmptyPaneProps {
   onOpenShell: () => void;
-  onOpenClaude: () => void;
+  onOpenAgent: (agent: AgentId) => void;
   onClose: () => void;
   creating: boolean;
+  queuePosition?: number;
 }
 
 /**
@@ -91,9 +102,15 @@ interface EmptyPaneProps {
  * nome. A combinação continua no `title` de cada botão (`emptyPaneActions`) e
  * em Configurações → Atalhos.
  */
-function EmptyPaneHint({ onOpenShell, onOpenClaude, onClose, creating }: EmptyPaneProps): JSX.Element {
+function EmptyPaneHint({ onOpenShell, onOpenAgent, onClose, creating, queuePosition }: EmptyPaneProps): JSX.Element {
   const lang = useLang();
-  const run: Record<string, () => void> = { shell: onOpenShell, claude: onOpenClaude, close: onClose };
+  const actions = emptyPaneActions(lang, queuePosition);
+  const run: Record<EmptyPaneActionId, () => void> = {
+    shell: onOpenShell,
+    claude: () => onOpenAgent('claude'),
+    antigravity: () => onOpenAgent('antigravity'),
+    close: onClose,
+  };
   return (
     <div className="pane-hint">
       <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -101,13 +118,18 @@ function EmptyPaneHint({ onOpenShell, onOpenClaude, onClose, creating }: EmptyPa
         <path d="M7 9 L10 12 L7 15" />
         <path d="M12 15 L17 15" />
       </svg>
+      {queuePosition !== undefined && (
+        <span className="pane-hint-queue mono" role="status" title={actions.find((a) => a.id === 'claude')?.title}>
+          {paneQueueText(queuePosition, lang)}
+        </span>
+      )}
       <div className="pane-hint-actions">
-        {emptyPaneActions(lang).map((action) => (
+        {actions.map((action) => (
           <button
             key={action.id}
             type="button"
             title={action.title}
-            disabled={creating}
+            disabled={creating || action.disabled === true}
             // O painel escuta `Enter` na captura pra abrir shell; o clique é
             // do botão e não pode subir pra lá como se fosse o painel.
             onClick={(ev) => {
@@ -137,11 +159,12 @@ export function Pane({
   onDismissBanner,
   onFocus,
   onOpenShell,
-  onOpenClaude,
+  onOpenAgent,
   onClose,
   splitItems,
   onSplit,
   creating = false,
+  queuePosition,
   terminalFontFamily,
   terminalFontSize,
   terminalMouseReporting,
@@ -149,6 +172,7 @@ export function Pane({
   onRecap,
   onDismissRecap,
   recapBusy = false,
+  keybindings,
 }: Props): JSX.Element {
   const { t, lang } = useT();
   const ref = useRef<HTMLDivElement | null>(null);
@@ -167,6 +191,9 @@ export function Pane({
   const hostedTitle = session ? sessionRowTitle(session, lang) : undefined;
   // Spec §5 — a hospedeira parada mostra "no shell" aqui, igual à sidebar.
   const detail = paneDetail(session, lang);
+  // A faixa do recap nomeia o agente desta sessão (Claude ou `agy`).
+  const recapAgent = session?.agent ?? 'claude';
+  const exitHint = session?.state === 'exited' ? exitAgentHint(session, lang, keybindings) : undefined;
   const classes = ['pane', `pane-${state}`];
   if (focused) classes.push('focused');
   if (session?.state === 'needs-input') classes.push('needs-input');
@@ -187,6 +214,9 @@ export function Pane({
       onKeyDownCapture={(ev) => {
         if (live) return;
         if (ev.key !== 'Enter') return;
+        // Painel na fila: o Enter seria um shell que o core recusa (409). Some
+        // em silêncio, como o botão desabilitado — a linha da fila já explica.
+        if (queuePosition !== undefined) return;
         // Enter com um botão da dica focado é o clique DELE ("Fechar painel"
         // não pode virar "abre um shell" só porque o painel escuta na captura).
         if ((ev.target as HTMLElement | null)?.closest?.('button')) return;
@@ -260,7 +290,13 @@ export function Pane({
           mouseReporting={terminalMouseReporting}
         />
       ) : (
-        <EmptyPaneHint onOpenShell={onOpenShell} onOpenClaude={onOpenClaude} onClose={onClose} creating={creating} />
+        <EmptyPaneHint
+          onOpenShell={onOpenShell}
+          onOpenAgent={onOpenAgent}
+          onClose={onClose}
+          creating={creating}
+          queuePosition={queuePosition}
+        />
       )}
 
       {/*
@@ -271,12 +307,12 @@ export function Pane({
       */}
       {resumeFresh && (
         <div className="pane-recap-strip">
-          <span>{recapBannerText(lang)}</span>
+          <span>{recapBannerText(lang, recapAgent)}</span>
           <span className="pane-spacer" />
           <button
             type="button"
             disabled={recapBusy}
-            title={recapActionTitle(lang)}
+            title={recapActionTitle(lang, recapAgent)}
             onClick={(ev) => {
               ev.stopPropagation();
               onRecap?.();
@@ -301,14 +337,23 @@ export function Pane({
         <div className="pane-exit-strip">
           <span>{t('pane.encerrou.processo', { codigo: session.exitCode ?? '?' })}</span>
           <span className="pane-spacer" />
-          <span>
-            <kbd>Enter</kbd> {t('pane.saida.enter')}
-          </span>
-          <span>
-            <kbd>Ctrl</kbd>
-            <kbd>Shift</kbd>
-            <kbd>C</kbd> {t('pane.saida.claude')}
-          </span>
+          {/* Encerrado E com agente na fila (o 202 aceita painel `exited`): as
+              teclas de reabrir seriam 409, então a faixa diz a fila no lugar. */}
+          {queuePosition !== undefined ? (
+            <span className="mono" role="status">{paneQueueText(queuePosition, lang)}</span>
+          ) : (
+            <>
+              <span>
+                <kbd>Enter</kbd> {t('pane.saida.enter')}
+              </span>
+              <span>
+                {exitHint?.keys.map((key) => (
+                  <kbd key={key}>{key}</kbd>
+                ))}{' '}
+                {exitHint?.label}
+              </span>
+            </>
+          )}
         </div>
       )}
     </div>

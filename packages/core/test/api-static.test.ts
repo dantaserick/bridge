@@ -86,7 +86,8 @@ describe('UI estática servida pelo core', () => {
   });
 
   it('com uiDir, /api com Origin de terceiro é 403 mesmo com o bearer certo', async () => {
-    core = createCore({ profileDir: tmp('bridge-profile-'), dbPath: ':memory:', port: 0, token: 'T', uiDir: buildUiDir() });
+    // `port: 4560` sem `start()`: a porta vinculada é a pedida até o `listen()`.
+    core = createCore({ profileDir: tmp('bridge-profile-'), dbPath: ':memory:', port: 4560, token: 'T', uiDir: buildUiDir() });
 
     const evil = await core.app.inject({
       method: 'GET',
@@ -107,6 +108,64 @@ describe('UI estática servida pelo core', () => {
     // (é justamente a página que ainda não tem token nenhum).
     const index = await core.app.inject({ method: 'GET', url: '/', headers: { origin: 'http://evil.example' } });
     expect(index.statusCode).toBe(200);
+  });
+
+  /**
+   * O app instalado: a UI vem DESTE core, então a única origem de navegador
+   * aceita é a dele, na porta REAL do `listen()` (com `port: 0` ela só existe
+   * depois do `start()`). O Vite (5173) não vale aqui — sem `BRIDGE_DEV=1` não
+   * há dev server nenhum — e outra porta loopback é página de terceiro (o
+   * `localhost:3000` de um projeto qualquer).
+   */
+  it('com uiDir, Origin pinada na porta vinculada: outra porta loopback e o Vite são 403 em /api e /ws', async () => {
+    const antes = process.env.BRIDGE_DEV;
+    delete process.env.BRIDGE_DEV;
+    try {
+      core = createCore({ profileDir: tmp('bridge-profile-'), dbPath: ':memory:', port: 0, token: 'T', uiDir: buildUiDir() });
+    } finally {
+      if (antes !== undefined) process.env.BRIDGE_DEV = antes;
+    }
+    const { port } = await core.start();
+
+    for (const origin of [`http://127.0.0.1:${port + 1}`, 'http://127.0.0.1:5173', 'http://localhost:5173', 'http://127.0.0.1']) {
+      const api = await core.app.inject({ method: 'GET', url: '/api/state', headers: { authorization: 'Bearer T', origin } });
+      expect(api.statusCode, `/api com ${origin}`).toBe(403);
+      const ws = await core.app.inject({ method: 'GET', url: '/ws?token=T', headers: { origin } });
+      expect(ws.statusCode, `/ws com ${origin}`).toBe(403);
+    }
+
+    for (const origin of [`http://127.0.0.1:${port}`, `http://localhost:${port}`]) {
+      const api = await core.app.inject({ method: 'GET', url: '/api/state', headers: { authorization: 'Bearer T', origin } });
+      expect(api.statusCode, `/api com ${origin}`).toBe(200);
+      const ws = await core.app.inject({ method: 'GET', url: '/ws?token=T', headers: { origin } });
+      expect(ws.statusCode, `/ws com ${origin}`).not.toBe(403);
+    }
+
+    const semOrigin = await core.app.inject({ method: 'GET', url: '/api/state', headers: { authorization: 'Bearer T' } });
+    expect(semOrigin.statusCode).toBe(200);
+  });
+
+  it('com uiDir e BRIDGE_DEV=1 (`dev:app`), o Vite em 127.0.0.1:5173 também passa', async () => {
+    const antes = process.env.BRIDGE_DEV;
+    process.env.BRIDGE_DEV = '1';
+    try {
+      core = createCore({ profileDir: tmp('bridge-profile-'), dbPath: ':memory:', port: 4560, token: 'T', uiDir: buildUiDir() });
+    } finally {
+      if (antes === undefined) delete process.env.BRIDGE_DEV;
+      else process.env.BRIDGE_DEV = antes;
+    }
+    const vite = await core.app.inject({
+      method: 'GET',
+      url: '/api/state',
+      headers: { authorization: 'Bearer T', origin: 'http://127.0.0.1:5173' },
+    });
+    expect(vite.statusCode).toBe(200);
+    const outra = await core.app.inject({
+      method: 'GET',
+      url: '/api/state',
+      headers: { authorization: 'Bearer T', origin: 'http://127.0.0.1:3000' },
+    });
+    expect(outra.statusCode).toBe(403);
   });
 
   // O estático é a única rota sem bearer. Se a classificação do caminho puder

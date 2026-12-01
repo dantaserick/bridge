@@ -15,6 +15,7 @@
  */
 import { MAX_USAGE_RANGE_DAYS, MIN_USAGE_DAY, USAGE_RANGES, t, type Language, type MessageKey } from '@bridge/shared';
 import type {
+  UsageAgent,
   UsageAnchoredRange,
   UsageByModel,
   UsageByProject,
@@ -307,7 +308,7 @@ export interface DailyRow {
   model: string;
   project: string;
   /** `main` = conversa principal; `subagents` = os subagentes dela. */
-  source: 'main' | 'subagents';
+  source: 'main' | 'subagents' | 'antigravity';
   input: number;
   output: number;
   cacheWrite: number;
@@ -426,6 +427,12 @@ export interface SummaryInput {
   pricing: PricingTable;
   /** O idioma dos avisos de modelo sem preço (spec §13). */
   lang: Language;
+  /**
+   * De qual agente é o relatório (0.22.0). `claude` (o default) lê `main` e
+   * `subagents`; `antigravity`, só as linhas `antigravity`. Os dois nunca se
+   * somam: os tokens de um não têm o preço nem a janela do outro.
+   */
+  agent?: UsageAgent;
 }
 
 export interface Summary {
@@ -449,7 +456,10 @@ export interface Summary {
  * daqui é só o TETO de `MAX_BUCKETS` (BU-11), que é sobre tamanho de corpo
  * HTTP, não sobre apresentação.
  */
-export function summarize({ rows, chartRows, chart, pricing, lang }: SummaryInput): Summary {
+export function summarize({ rows: allRows, chartRows: allChartRows, chart, pricing, lang, agent = 'claude' }: SummaryInput): Summary {
+  const ofAgent = (row: DailyRow): boolean => (row.source === 'antigravity') === (agent === 'antigravity');
+  const rows = allRows.filter(ofAgent);
+  const chartRows = allChartRows.filter(ofAgent);
   const totals = emptyTotals();
   let totalsSawPrice = false;
 
@@ -485,7 +495,8 @@ export function summarize({ rows, chartRows, chart, pricing, lang }: SummaryInpu
     if (cost !== undefined) totalsSawPrice = true;
     addRow(totals, row, cost);
 
-    const source = bySource[row.source] ?? bySource.main;
+    // No relatório do `agy` tudo é `main`: ele não separa subagente na origem.
+    const source = row.source === 'subagents' ? bySource.subagents : bySource.main;
     if (cost !== undefined) source.sawPrice = true;
     addRow(source.totals, row, cost);
 

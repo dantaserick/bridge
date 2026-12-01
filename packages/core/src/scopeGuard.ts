@@ -24,8 +24,18 @@
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { realpathSync } from 'node:fs';
 import { sanitizeDisplay, t, type Language, type MessageKey } from '@bridge/shared';
-import type { Workspace } from '@bridge/shared';
+import type { AgentId, Workspace } from '@bridge/shared';
 import { asRecord, asString } from './adapters/payload.js';
+
+/**
+ * Os escritores do Antigravity (conferidos em transcripts reais): os
+ * três declaram o alvo SÓ no `TargetFile`. A leitura dele (`view_file`, com
+ * `AbsolutePath`) fica de fora de propósito: a guarda do agy nasce
+ * cercando escrita, que é o estrago que não volta; `create_file`/`edit_file`
+ * não existem no agy.
+ */
+const ANTIGRAVITY_WRITE_TOOLS = ['write_to_file', 'replace_file_content', 'multi_replace_file_content'] as const;
+const ANTIGRAVITY_PATH_FIELDS = ['TargetFile'] as const;
 
 /**
  * As ferramentas do Claude Code que declaram um CAMINHO no `tool_input` e,
@@ -50,6 +60,7 @@ export const SCOPE_GUARDED_TOOLS: ReadonlySet<string> = new Set([
   'Glob',
   'Grep',
   'LS',
+  ...ANTIGRAVITY_WRITE_TOOLS,
 ]);
 
 /**
@@ -200,7 +211,12 @@ export function declaredPaths(toolName: string, toolInput: unknown): string[] {
   if (!SCOPE_GUARDED_TOOLS.has(toolName)) return [];
   const input = asRecord(toolInput);
   const out: string[] = [];
-  for (const field of SCOPE_PATH_FIELDS) {
+  // Cada agente com os SEUS campos: um `file_path` enfiado num `write_to_file`
+  // não é caminho que o agy vá usar, e julgá-lo só daria falso positivo.
+  const fields = (ANTIGRAVITY_WRITE_TOOLS as readonly string[]).includes(toolName)
+    ? ANTIGRAVITY_PATH_FIELDS
+    : SCOPE_PATH_FIELDS;
+  for (const field of fields) {
     const value = asString(input[field]);
     if (value !== undefined && value.trim() !== '') out.push(value);
   }
@@ -326,7 +342,13 @@ const MENU_KEY: Record<ScopeRootKind, MessageKey> = {
   folder: 'core.escopo.menu.repo',
 };
 
-export function scopeDenyReply(violation: ScopeViolation, root: ScopeRoot, lang: Language): object {
+/**
+ * O corpo da recusa no formato de QUEM lê: o Claude Code espera o
+ * `hookSpecificOutput`; o Antigravity lê `decision` + `reason` do stdout do
+ * `PreToolUse`. A razão é a mesma frase nos dois.
+ */
+export function scopeDenyReply(violation: ScopeViolation, root: ScopeRoot, lang: Language, agent?: AgentId): object {
+  if (agent === 'antigravity') return { decision: 'deny', reason: scopeDenyReason(violation, root, lang) };
   return {
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',

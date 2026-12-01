@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import type { Tab } from '@bridge/shared';
-import { adoptableTabs, emptyPaneActions, parseSplitAction, splitMenuItems } from '../src/paneModel.js';
+import type { LauncherStatus, Session, Tab } from '@bridge/shared';
+import {
+  adoptableTabs,
+  emptyPaneActions,
+  exitAgentHint,
+  paneQueuePosition,
+  paneQueueText,
+  parseSplitAction,
+  splitMenuItems,
+} from '../src/paneModel.js';
 
 
 /**
@@ -62,8 +70,13 @@ describe('parseSplitAction', () => {
 });
 
 describe('emptyPaneActions', () => {
-  it('traz os três botões pedidos, nesta ordem', () => {
-    expect(emptyPaneActions(PT).map((a) => a.label)).toEqual(['Abrir shell', 'Abrir Claude Code', 'Fechar painel']);
+  it('traz os quatro botões pedidos, nesta ordem (o Antigravity logo depois do Claude Code)', () => {
+    expect(emptyPaneActions(PT).map((a) => a.label)).toEqual([
+      'Abrir shell',
+      'Abrir Claude Code',
+      'Abrir Antigravity',
+      'Fechar painel',
+    ]);
   });
 
   /**
@@ -76,12 +89,83 @@ describe('emptyPaneActions', () => {
     expect(new Set(actions.map((a) => a.id)).size).toBe(actions.length);
     expect(actions.find((a) => a.id === 'shell')?.title).toContain('Enter');
     expect(actions.find((a) => a.id === 'claude')?.title).toContain('Ctrl+Shift+C');
+    expect(actions.find((a) => a.id === 'antigravity')?.title).toContain('Ctrl+Shift+A');
     expect(actions.find((a) => a.id === 'close')?.title).toContain('Ctrl+Shift+X');
+  });
+
+  /**
+   * Painel com agente ENFILEIRADO. O core recusa
+   * qualquer sessão nele (409), então abrir shell ou Claude Code aqui seria
+   * um botão que só sabe falhar. Fechar continua: é o jeito de desistir, e o
+   * core tira o pendente da fila junto.
+   */
+  it('com o painel na fila, shell e Claude Code saem do ar e o tooltip diz por quê; fechar continua', () => {
+    const actions = emptyPaneActions(PT, 2);
+    const byId = Object.fromEntries(actions.map((a) => [a.id, a]));
+    expect(byId.shell?.disabled).toBe(true);
+    expect(byId.claude?.disabled).toBe(true);
+    expect(byId.antigravity?.disabled).toBe(true);
+    expect(byId.close?.disabled).toBeFalsy();
+    expect(byId.claude?.title).toContain('fila');
+    expect(byId.antigravity?.title).toContain('fila');
+    expect(emptyPaneActions(PT).every((a) => !a.disabled)).toBe(true);
   });
 
   it('é pt-BR sem emoji (DESIGN.md)', () => {
     for (const action of emptyPaneActions(PT)) {
       expect(action.label).toMatch(/^[A-Za-zÀ-ÿ ]+$/);
     }
+  });
+});
+
+describe('paneQueuePosition / paneQueueText', () => {
+  const status = (pending: Array<{ paneId: string; position: number }>): LauncherStatus => ({
+    enabled: true,
+    maxConcurrent: 1,
+    active: 1,
+    serverLimited: 0,
+    spacingMs: 500,
+    pending: pending.map((p, i) => ({ id: `lnch_${i}`, workspaceId: 'ws-1', agent: 'claude', requestedAt: 0, ...p })),
+  });
+
+  it('acha o pendente DESTE painel no status agregado e devolve a posição dele', () => {
+    const s = status([
+      { paneId: 'pane-a', position: 1 },
+      { paneId: 'pane-b', position: 2 },
+    ]);
+    expect(paneQueuePosition(s, 'pane-b')).toBe(2);
+    expect(paneQueuePosition(s, 'pane-c')).toBeUndefined();
+    // Antes do primeiro `GET /api/launcher`, ninguém está na fila.
+    expect(paneQueuePosition(undefined, 'pane-a')).toBeUndefined();
+  });
+
+  it('o texto do painel diz a posição, nos dois idiomas', () => {
+    expect(paneQueueText(3, PT)).toBe('na fila do escalonador (posição 3)');
+    expect(paneQueueText(3, 'en')).toBe('in the scheduler queue (position 3)');
+  });
+});
+
+describe('exitAgentHint — faixa do painel encerrado', () => {
+  const ended = (over: Partial<Session>): Session =>
+    ({ id: 's', paneId: 'p', kind: 'agent', state: 'exited', cwd: 'C:\a', createdAt: 1, ...over }) as Session;
+
+  it('sessão do Antigravity oferece o Antigravity com o atalho atual', () => {
+    const hint = exitAgentHint(ended({ agent: 'antigravity' }), PT, { 'agent.antigravity': 'Ctrl+Alt+G' });
+    expect(hint).toEqual({ agent: 'antigravity', keys: ['Ctrl', 'Alt', 'G'], label: 'Antigravity de novo' });
+  });
+
+  it('shell que hospedava o Antigravity também oferece o Antigravity', () => {
+    const hint = exitAgentHint(ended({ kind: 'shell', hosted: { agent: 'antigravity', since: 1 } }), PT);
+    expect(hint.label).toBe('Antigravity de novo');
+    expect(hint.keys).toEqual(['Ctrl', 'Shift', 'A']);
+  });
+
+  it('shell puro ou sessão sem agente cai no Claude Code, com o atalho de hoje', () => {
+    expect(exitAgentHint(ended({ kind: 'shell' }), PT)).toEqual({
+      agent: 'claude',
+      keys: ['Ctrl', 'Shift', 'C'],
+      label: 'Claude Code de novo',
+    });
+    expect(exitAgentHint(ended({ kind: 'shell' }), 'en').label).toBe('Claude Code again');
   });
 });

@@ -45,7 +45,7 @@ describe('API', () => {
     }
   });
 
-  it('GET /api/keybindings devolve as 19 ações, com o keybindings.json do perfil mesclado', async () => {
+  it('GET /api/keybindings devolve as 20 ações, com o keybindings.json do perfil mesclado', async () => {
     const profileDir = tmp();
     writeFileSync(join(profileDir, 'keybindings.json'), JSON.stringify({ 'tab.new': 'F2', 'pane.fly': 'F5' }), 'utf8');
     core = createCore({ profileDir, dbPath: ':memory:', port: 0, token: 'T' });
@@ -57,9 +57,9 @@ describe('API', () => {
     expect(body['tab.new']).toBe('F2');
     expect(body['pane.splitV']).toBe('Ctrl+Shift+D');
     expect(body).not.toHaveProperty('pane.fly');
-    // As 19 ações + o campo irmão `problems`, que só aparece porque o arquivo
+    // As 20 ações + o campo irmão `problems`, que só aparece porque o arquivo
     // deste caso traz uma ação inventada.
-    expect(Object.keys(body).filter((k) => k !== 'problems')).toHaveLength(19);
+    expect(Object.keys(body).filter((k) => k !== 'problems')).toHaveLength(20);
     expect(body.problems).toEqual([{ kind: 'acao-desconhecida', action: 'pane.fly' }]);
   });
 
@@ -67,7 +67,7 @@ describe('API', () => {
     core = createCore({ profileDir: tmp(), dbPath: ':memory:', port: 0, token: 'T' });
     const res = await core.app.inject({ method: 'GET', url: '/api/keybindings', headers: AUTH });
     const body = res.json() as Record<string, unknown>;
-    expect(Object.keys(body)).toHaveLength(19);
+    expect(Object.keys(body)).toHaveLength(20);
     expect(body).not.toHaveProperty('problems');
   });
 
@@ -81,6 +81,31 @@ describe('API', () => {
     core = createCore({ profileDir: tmp(), dbPath: ':memory:', port: 0, token: 'T' });
     const res = await core.app.inject({ method: 'GET', url: '/api/state' });
     expect(res.statusCode).toBe(401);
+  });
+
+  /**
+   * Um token só: o do `instance.json`. Qualquer outro — inclusive um que
+   * algum dia tenha valido por outro caminho — é 401 em toda rota `/api/*` e
+   * no `/ws`, com o core de pé de verdade (socket real, não `inject`).
+   */
+  it('só o token local autentica: outro token recebe 401 na API e no WS', async () => {
+    core = createCore({ profileDir: tmp(), dbPath: ':memory:', port: 0, token: 'T' });
+    const { port } = await core.start();
+    const url = `http://127.0.0.1:${port}`;
+    for (const path of ['/api/state', '/api/usage?range=day', '/api/usage?range=day&agent=antigravity', '/api/config']) {
+      const r = await fetch(url + path, { headers: { authorization: 'Bearer nao-e-o-token' } });
+      expect(r.status, path).toBe(401);
+      const ok = await fetch(url + path, { headers: AUTH });
+      expect(ok.status, `${path} com o token local`).toBe(200);
+    }
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=nao-e-o-token`);
+    const outcome = await new Promise<{ status?: number; code?: number }>((res) => {
+      ws.once('unexpected-response', (_req, response) => res({ status: response.statusCode }));
+      ws.once('open', () => res({ code: 1000 }));
+      ws.once('error', () => res({ code: -1 }));
+    });
+    ws.terminate();
+    expect(outcome.status).toBe(401);
   });
 
   it('POST /api/workspaces: cwd inexistente → 400; cwd real → 201 e aparece em GET /api/state', async () => {
@@ -140,6 +165,23 @@ describe('API', () => {
     });
     expect(created.statusCode).toBe(422);
     expect(created.json().error).toBeTruthy();
+  }, 10000);
+
+  it('POST /api/sessions agent antigravity passa pelo schema (não é 400)', async () => {
+    core = createCore({ profileDir: tmp(), dbPath: ':memory:', port: 0, token: 'T' });
+    const ws = await core.app.inject({ method: 'POST', url: '/api/workspaces', headers: AUTH, payload: { cwd: tmp() } });
+    const { pane } = ws.json() as { pane: { id: string } };
+
+    const created = await core.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: AUTH,
+      payload: { paneId: pane.id, kind: 'agent', agent: 'antigravity' },
+    });
+    // Sem `agy` na máquina o `available()` recusa (422); com ele a sessão
+    // sobe. O que importa aqui é só que o enum aceita o valor — 400 seria o
+    // schema barrando.
+    expect(created.statusCode).not.toBe(400);
   }, 10000);
 
   it('POST /api/sessions paneId inexistente → 404 (via PaneNotFoundError, não 422)', async () => {
@@ -592,27 +634,29 @@ describe('API', () => {
     expect(core.deps.sessions.get(session.id)?.state).not.toBe('stuck');
   });
 
-  it('/ws recusa Origin que não seja loopback (403) e aceita 127.0.0.1/localhost', async () => {
-    core = createCore({ profileDir: tmp(), dbPath: ':memory:', port: 0, token: 'T' });
+  /**
+   * Origem PINADA (no lugar do antigo `LOOPBACK_ORIGIN`): loopback em outra
+   * porta é outro programa — o dev server de qualquer projeto, por exemplo —
+   * e é recusado em `/ws` e em `/api`.
+   * Aceita só a origem da UI deste core (`127.0.0.1`/`localhost` na porta
+   * vinculada) e, sem UI servida (`dev:core`), o Vite do `dev:ui` em 5173.
+   * `port: 4560` sem `start()`: a porta vinculada é a pedida até o `listen()`.
+   */
+  const OUTRA_PORTA = ['http://127.0.0.1:3000', 'http://localhost:4561', 'http://127.0.0.1', 'http://localhost:5174'];
+  const DA_UI = ['http://127.0.0.1:4560', 'http://localhost:4560', 'http://127.0.0.1:5173'];
 
-    const evil = await core.app.inject({
-      method: 'GET',
-      url: '/ws?token=T',
-      headers: { origin: 'http://evil.example' },
-    });
-    expect(evil.statusCode).toBe(403);
+  it('/ws recusa Origin fora da UI (terceiro, https, outra porta loopback) e aceita a origem exata', async () => {
+    core = createCore({ profileDir: tmp(), dbPath: ':memory:', port: 4560, token: 'T' });
 
-    const httpsLoopback = await core.app.inject({
-      method: 'GET',
-      url: '/ws?token=T',
-      headers: { origin: 'https://127.0.0.1:5173' },
-    });
-    expect(httpsLoopback.statusCode).toBe(403);
+    for (const origin of ['http://evil.example', 'https://127.0.0.1:5173', ...OUTRA_PORTA]) {
+      const res = await core.app.inject({ method: 'GET', url: '/ws?token=T', headers: { origin } });
+      expect(res.statusCode, `origin ${origin} devia dar 403`).toBe(403);
+    }
 
     // Origin aceito passa da auth: o 400 vem do upgrade ausente, não do 403.
-    for (const origin of ['http://127.0.0.1:5173', 'http://localhost:5173']) {
+    for (const origin of DA_UI) {
       const ok = await core.app.inject({ method: 'GET', url: '/ws?token=T', headers: { origin } });
-      expect(ok.statusCode).not.toBe(403);
+      expect(ok.statusCode, `origin ${origin} devia passar`).not.toBe(403);
       expect(ok.statusCode).not.toBe(401);
     }
   });
@@ -623,10 +667,10 @@ describe('API', () => {
    * não segura o efeito colateral de um POST simples, só a leitura da
    * resposta. Pedido SEM `Origin` (CLI, shim, main do Electron) passa.
    */
-  it('/api recusa Origin fora do loopback (403), aceita loopback e passa sem Origin', async () => {
-    core = createCore({ profileDir: tmp(), dbPath: ':memory:', port: 0, token: 'T' });
+  it('/api recusa Origin fora da UI (403), aceita a origem exata e passa sem Origin', async () => {
+    core = createCore({ profileDir: tmp(), dbPath: ':memory:', port: 4560, token: 'T' });
 
-    for (const origin of ['http://evil.example', 'https://127.0.0.1:5173', 'file://']) {
+    for (const origin of ['http://evil.example', 'https://127.0.0.1:5173', 'file://', 'null', ...OUTRA_PORTA]) {
       const res = await core.app.inject({
         method: 'GET',
         url: '/api/state',
@@ -635,7 +679,7 @@ describe('API', () => {
       expect(res.statusCode, `origin ${origin} devia dar 403`).toBe(403);
     }
 
-    for (const origin of ['http://127.0.0.1:5173', 'http://localhost:5173', 'http://127.0.0.1']) {
+    for (const origin of DA_UI) {
       const res = await core.app.inject({
         method: 'GET',
         url: '/api/state',

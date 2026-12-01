@@ -11,7 +11,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { WebSocketServer, type WebSocket as WsSocket } from 'ws';
+import type { HelloState, Session } from '@bridge/shared';
 import { createCore } from '../../core/src/core.js';
 import type { Core } from '../../core/src/core.js';
 
@@ -223,6 +227,7 @@ afterAll(async () => {
   }
 });
 
+
 describe('bridge (CLI)', () => {
   it('sem core: sai 1 com a mensagem pt-BR', async () => {
     const emptyProfile = tmpTree('bridge-cli-sem-core-');
@@ -414,6 +419,15 @@ describe('bridge (CLI)', () => {
     expect(core.deps.db.workspaces.get(task.workspace.id)).toBeUndefined();
   });
 
+  it('--no-agent ANTES dos positionals: o repo não vira valor da flag', async () => {
+    const repoPath = makeRepo();
+    const res = await runCli(['task', 'new', '--no-agent', repoPath, 'flag-na-frente', '--json'], baseEnv);
+    expect(res.status, `stderr: ${res.stderr}`).toBe(0);
+    const task = JSON.parse(res.stdout) as { workspace: { id: string; worktree?: { path: string } } };
+    expect(task.workspace.worktree?.path).toBeTruthy();
+    await runCli(['task', 'rm', task.workspace.id, '--json'], baseEnv);
+  });
+
   it('--base=main (fix round 1): --flag=valor em task new', async () => {
     const repoPath = makeRepo();
     const res = await runCli(
@@ -517,6 +531,7 @@ describe('bridge (CLI)', () => {
       expect(res.stderr).toContain('painel não encontrado: pane_nao_existe');
     });
   });
+
   /**
    * Minor 12 da onda final: ajuda e versão são o primeiro contato de quem
    * instalou o app — e não podem depender do core estar de pé (`bridge` num
@@ -531,7 +546,18 @@ describe('bridge (CLI)', () => {
       expect(res.status).toBe(0);
       expect(res.stderr).toBe('');
       expect(res.stdout).toContain('bridge notify');
+      expect(res.stdout).toContain('bridge ask');
       expect(res.stdout).toContain('--json');
+    });
+
+    it('a ajuda lista exatamente os comandos que existem', async () => {
+      const out = await runCli(['--help'], noCoreEnv());
+      const cmds = [...new Set(out.stdout.match(/bridge [a-z]+/g))].sort();
+      expect(cmds).toEqual(
+        ['ask', 'focus', 'list', 'new', 'notify', 'resume', 'send', 'status', 'task', 'usage', 'watch'].map(
+          (c) => `bridge ${c}`,
+        ),
+      );
     });
 
     it('bridge sem argumento nenhum mostra a ajuda no stdout e sai 0', async () => {
@@ -658,6 +684,558 @@ describe('bridge (CLI)', () => {
       const res = await runCli(['watch', '--evets', 'notification'], baseEnv);
       expect(res.status).toBe(1);
       expect(res.stderr).toContain('flag desconhecida: --evets');
+    });
+  });
+});
+
+/**
+ * `bridge ask` e o `--agent agy` contra um core FALSO: HTTP
+ * + `/ws` montados aqui, sem PTY nem agente nenhum. O core de verdade da suíte
+ * acima não serve — o `ask` espera um turno do agente terminar em `done`, e a
+ * rota `/reply` é de outra task; o que se prova aqui é a CONVERSA da CLI com o
+ * core: quais rotas, em que ordem, com que corpo, e o que sai no terminal.
+ */
+interface FakeReq {
+  method: string;
+  path: string;
+  body: unknown;
+  at: number;
+}
+
+interface FakeOpts {
+  state?: HelloState;
+  /** `POST /api/sessions` responde 202 (escalonador segurou) em vez da sessão criada. */
+  queued?: boolean;
+  reply?: Record<string, unknown>;
+  aborted?: string;
+  /** A sessão nova morre antes do primeiro byte (agente que não sobe). */
+  exitBeforeOutput?: boolean;
+  /**
+   * Estados que a sessão alvo anuncia (`session.state`) depois do POST do
+   * roteiro. Com `stuck` o roteiro NÃO termina — o runner de verdade fica
+   * esperando o `done`/`idle` que viria depois da resposta do dono.
+   */
+  targetStates?: string[];
+}
+
+interface FakeBridge {
+  env: NodeJS.ProcessEnv;
+  reqs: FakeReq[];
+  /** Quando o core falso anunciou `sawOutput: true` da sessão nova. */
+  sawOutputAt?: number;
+  close: () => Promise<void>;
+}
+
+function fakeSession(over: Partial<Session> & { id: string }): Session {
+  return {
+    paneId: 'pane_x',
+    workspaceId: 'ws_1',
+    kind: 'agent',
+    state: 'idle',
+    stateSince: 1,
+    createdAt: 1,
+    ...over,
+  } as Session;
+}
+
+function fakeState(sessions: Session[]): HelloState {
+  return {
+    layout: {
+      repos: [],
+      workspaces: [
+        { id: 'ws_1', name: 'app', cwd: 'C:\\projetos\\app', createdAt: 1 },
+        { id: 'ws_2', name: 'outro', cwd: 'C:\\projetos\\outro', createdAt: 2 },
+      ],
+      tabs: [
+        { id: 'tab_1', workspaceId: 'ws_1', title: 'Terminal', kind: 'terminal', order: 0 },
+        { id: 'tab_2', workspaceId: 'ws_2', title: 'Terminal', kind: 'terminal', order: 0 },
+      ],
+      panes: [
+        { id: 'pane_0', tabId: 'tab_1', cwd: 'C:\\projetos\\app' },
+        { id: 'pane_1', tabId: 'tab_1', cwd: 'C:\\projetos\\app' },
+        { id: 'pane_9', tabId: 'tab_2', cwd: 'C:\\projetos\\outro' },
+      ],
+      layouts: {},
+    },
+    sessions,
+    unread: [],
+  } as unknown as HelloState;
+}
+
+async function fakeBridge(opts: FakeOpts = {}): Promise<FakeBridge> {
+  const reqs: FakeReq[] = [];
+  const sockets: Array<{ events: string[]; ws: WsSocket }> = [];
+  const state = opts.state ?? fakeState([]);
+  const fake: FakeBridge = { env: {}, reqs, close: async () => undefined };
+  let pendingAgent: unknown;
+
+  /** Mesmo filtro do `/ws` de verdade: prefixo de `type`. */
+  const emit = (msg: Record<string, unknown>): void => {
+    const type = String(msg.type);
+    for (const s of sockets) {
+      if (s.events.length === 0 || s.events.some((p) => type.startsWith(p))) s.ws.send(JSON.stringify(msg));
+    }
+  };
+  /** A sessão nova nasce muda e só depois "fala" (o primeiro byte do PTY). */
+  const mortas = new Set<string>();
+  const announce = (session: Session): void => {
+    emit({ type: 'session.created', session });
+    if (opts.exitBeforeOutput) {
+      mortas.add(session.id);
+      // Como o core de verdade (`Sessions.exited`): a morte chega SÓ como
+      // `session.exited { id, exitCode }` — nenhum `session.updated` antes.
+      setTimeout(() => emit({ type: 'session.exited', id: session.id, exitCode: 1 }), 80);
+      return;
+    }
+    setTimeout(() => {
+      fake.sawOutputAt = Date.now();
+      emit({ type: 'session.updated', session: { ...session, sawOutput: true } });
+    }, 80);
+  };
+  const novaSessao = (agent: unknown): Session =>
+    fakeSession({
+      id: 'sess_novo',
+      paneId: 'pane_2',
+      agent: agent as Session['agent'],
+      state: 'running',
+      sawOutput: false,
+    });
+
+  const server = createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c: Buffer) => (raw += c.toString('utf8')));
+    req.on('end', () => {
+      const body = raw ? (JSON.parse(raw) as unknown) : undefined;
+      const path = req.url ?? '';
+      const method = req.method ?? 'GET';
+      reqs.push({ method, path, body, at: Date.now() });
+      const send = (code: number, payload?: unknown): void => {
+        res.writeHead(code, { 'content-type': 'application/json' });
+        res.end(payload === undefined ? '' : JSON.stringify(payload));
+      };
+      const sessionAgent = (body as { agent?: unknown } | undefined)?.agent;
+      if (method === 'GET' && path === '/api/state') return send(200, state);
+      if (method === 'GET' && path === '/api/repos') return send(200, [{ id: 'repo_1', path: 'C:\\r', name: 'r' }]);
+      if (method === 'POST' && path === '/api/tasks') return send(201, { workspace: { id: 'ws_t', name: 'minha-task' } });
+      if (method === 'POST' && /^\/api\/panes\/[^/]+\/split$/.test(path)) {
+        return send(201, { id: 'pane_2', tabId: 'tab_1', cwd: 'C:\\projetos\\app' });
+      }
+      if (method === 'POST' && path === '/api/sessions') {
+        if (opts.queued) {
+          pendingAgent = sessionAgent;
+          return send(202, { queued: true, id: 'launch_1', position: 1, reason: 'max-concurrent' });
+        }
+        const s = novaSessao(sessionAgent);
+        send(201, s);
+        announce(s);
+        return;
+      }
+      if (method === 'POST' && path === '/api/launcher/launch-now') {
+        send(200, {});
+        announce(novaSessao(pendingAgent));
+        return;
+      }
+      const script = /^\/api\/sessions\/([^/]+)\/script$/.exec(path);
+      if (script && method === 'POST') {
+        const sessionId = decodeURIComponent(script[1]!);
+        if (mortas.has(sessionId)) return send(422, { error: 'sessão encerrada (core falso)' });
+        send(202, { total: 1 });
+        setTimeout(() => {
+          emit({ type: 'script.step', sessionId, index: 0, total: 1, phase: 'typing' });
+          for (const st of opts.targetStates ?? []) {
+            emit({ type: 'session.state', id: sessionId, state: st, stateSince: Date.now() });
+          }
+          if (opts.targetStates?.includes('stuck')) return;
+          emit({
+            type: 'script.finished',
+            sessionId,
+            steps: opts.aborted ? 0 : 1,
+            ...(opts.aborted ? { aborted: opts.aborted } : {}),
+          });
+        }, 30);
+        return;
+      }
+      if (script && method === 'DELETE') return send(200, {});
+      const reply = /^\/api\/sessions\/([^/]+)\/reply$/.exec(path);
+      if (reply && method === 'GET') {
+        const sessionId = decodeURIComponent(reply[1]!);
+        return send(200, opts.reply ?? { sessionId, agent: 'claude', state: 'done', text: 'tudo certo' });
+      }
+      // 0.21.1 — o `ask` espera a tela do agente ficar quieta (`waitQuietScreen`)
+      // antes de digitar. Tela estável: a espera é só o `ASK_QUIET_MS` (1,5 s).
+      if (method === 'GET' && /^\/api\/sessions\/[^/]+\/scrollback$/.test(path)) {
+        return send(200, { data: '> pronto', cols: 80, rows: 24 });
+      }
+      send(404, { error: 'rota falsa ausente' });
+    });
+  });
+  const wss = new WebSocketServer({ noServer: true });
+  server.on('upgrade', (req, socket, head) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const events = (url.searchParams.get('events') ?? '').split(',').filter((e) => e !== '');
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      const entry = { events, ws };
+      sockets.push(entry);
+      ws.on('close', () => {
+        const i = sockets.indexOf(entry);
+        if (i >= 0) sockets.splice(i, 1);
+      });
+      // O `hello` ignora o filtro, como no core de verdade.
+      ws.send(JSON.stringify({ type: 'hello', state }));
+    });
+  });
+  await new Promise<void>((res) => server.listen(0, '127.0.0.1', () => res()));
+  const addr = server.address() as AddressInfo;
+  fake.env = {
+    ...process.env,
+    BRIDGE_PORT: String(addr.port),
+    BRIDGE_TOKEN: 'tok-falso',
+    BRIDGE_LANG: 'pt-BR',
+    BRIDGE_PROFILE_DIR: tmpTree('bridge-cli-ask-'),
+  };
+  delete fake.env.BRIDGE_SESSION;
+  fake.close = async () => {
+    for (const client of wss.clients) client.terminate();
+    wss.close();
+    await new Promise<void>((res) => server.close(() => res()));
+  };
+  return fake;
+}
+
+describe('--agent agy e bridge ask (core falso)', () => {
+  const abertos: FakeBridge[] = [];
+  afterEach(async () => {
+    while (abertos.length > 0) await abertos.pop()!.close();
+  });
+  async function abre(opts?: FakeOpts): Promise<FakeBridge> {
+    const fake = await fakeBridge(opts);
+    abertos.push(fake);
+    return fake;
+  }
+  /** As rotas que o comando chamou, sem o `GET /api/config` que todo processo faz (idioma). */
+  const rotas = (fake: FakeBridge): string[] =>
+    fake.reqs.map((r) => `${r.method} ${r.path}`).filter((r) => r !== 'GET /api/config');
+  /**
+   * As rotas com a sondagem da tela quieta (0.21.1, `waitQuietScreen`) colapsada
+   * numa linha: quantos `GET …/scrollback` saem depende do relógio, a ordem não.
+   */
+  const rotasSemSondagem = (fake: FakeBridge): string[] =>
+    rotas(fake).filter((r, i, all) => !(r.endsWith('/scrollback') && all[i - 1] === r));
+
+  /** O chamador: a sessão Claude de onde o `bridge ask` sai, no painel `pane_1` do `ws_1`. */
+  const chamador = fakeSession({ id: 'sess_chamador', paneId: 'pane_1', agent: 'claude', state: 'running' });
+
+  it('new --agent agy: a sessão nasce `antigravity`', async () => {
+    const fake = await abre();
+    const res = await runCli(['new', '--agent', 'agy', '--json'], fake.env);
+    expect(res.status, `stderr: ${res.stderr}`).toBe(0);
+    const criar = fake.reqs.find((r) => r.method === 'POST' && r.path === '/api/sessions');
+    expect(criar?.body).toMatchObject({ kind: 'agent', agent: 'antigravity' });
+  });
+
+  it('task new … --agent agy: a tarefa nasce com o agente `antigravity`', async () => {
+    const fake = await abre();
+    const res = await runCli(['task', 'new', 'repo_1', 'minha-task', '--agent', 'AGY'], fake.env);
+    expect(res.status, `stderr: ${res.stderr}`).toBe(0);
+    const criar = fake.reqs.find((r) => r.method === 'POST' && r.path === '/api/tasks');
+    expect(criar?.body).toMatchObject({ repoId: 'repo_1', name: 'minha-task', agent: 'antigravity' });
+  });
+
+  describe('ask', () => {
+    /**
+     * Uma Antigravity livre que um `ask` anterior abriu (`tag: 'bridge-ask'`)
+     * no workspace do chamador, e as que NÃO servem — inclusive a
+     * conversa de trabalho do dono (sem marca) e o `agy` hospedado num shell.
+     */
+    const ASK = 'bridge-ask';
+    const comAgy = (): HelloState =>
+      fakeState([
+        chamador,
+        fakeSession({ id: 'sess-agy-dono', agent: 'antigravity', state: 'idle', sawOutput: true }),
+        fakeSession({ id: 'sess-agy-shell', kind: 'shell', hosted: { agent: 'antigravity' } as Session['hosted'], state: 'done' }),
+        fakeSession({ id: 'sess-agy-morta', agent: 'antigravity', state: 'exited', tag: ASK }),
+        fakeSession({ id: 'sess-agy-ocupada', agent: 'antigravity', state: 'running', tag: ASK }),
+        fakeSession({ id: 'sess-agy-outro-ws', workspaceId: 'ws_2', agent: 'antigravity', state: 'idle', tag: ASK }),
+        fakeSession({ id: 'sess-agy-1', agent: 'antigravity', state: 'idle', sawOutput: true, tag: ASK }),
+      ]);
+    const respostaAgy = {
+      sessionId: 'sess-agy-1',
+      agent: 'antigravity',
+      state: 'done',
+      text: 'Achei 2 problemas.\nO segundo é grave.',
+    };
+
+    it('--agent antigravity: reaproveita a sessão livre, roteiro de 1 passo, imprime a resposta', async () => {
+      const fake = await abre({ state: comAgy(), reply: respostaAgy });
+      const env = { ...fake.env, BRIDGE_SESSION: 'sess_chamador' };
+      const res = await runCli(['ask', '--agent', 'antigravity', 'Revise', 'src/core.ts'], env);
+      expect(res.status, `stderr: ${res.stderr}`).toBe(0);
+      expect(rotas(fake)).toEqual([
+        'GET /api/state',
+        'POST /api/sessions/sess-agy-1/script',
+        'GET /api/sessions/sess-agy-1/reply',
+      ]);
+      const roteiro = fake.reqs.find((r) => r.path.endsWith('/script'));
+      expect(roteiro?.body).toEqual({
+        version: 1,
+        // `idle` aceita `done` E `idle`: um turno que o agy fecha
+        // com `USER_CANCELED` cai em `idle`, e esperar `done` seria pra sempre.
+        steps: [{ prompt: 'Revise src/core.ts', typingMs: 0, pauseMs: 0, waitFor: 'idle' }],
+      });
+      expect(res.stdout).toContain('[sess-agy-1 · antigravity]');
+      // A resposta é multi-linha e continua multi-linha no terminal.
+      expect(res.stdout).toContain('Achei 2 problemas.\nO segundo é grave.');
+      // O passo a passo do roteiro não aparece; o `ask` só imprime a resposta.
+      expect(res.stdout).not.toContain('passo 1/1');
+    });
+
+    it('--json: o objeto da rota `/reply` como veio', async () => {
+      const fake = await abre({ state: comAgy(), reply: respostaAgy });
+      const res = await runCli(['ask', '--agent', 'agy', 'Revise src/core.ts', '--json'], {
+        ...fake.env,
+        BRIDGE_SESSION: 'sess_chamador',
+      });
+      expect(res.status, `stderr: ${res.stderr}`).toBe(0);
+      expect(JSON.parse(res.stdout)).toEqual(respostaAgy);
+    });
+
+    it('--agent claude sem Claude livre: divide o painel do chamador, cria, espera falar e só então manda', async () => {
+      // O único Claude do workspace é o próprio chamador — não conta.
+      const fake = await abre({ state: fakeState([chamador]) });
+      const res = await runCli(['ask', '--agent', 'claude', 'Revise o plano'], {
+        ...fake.env,
+        BRIDGE_SESSION: 'sess_chamador',
+      });
+      expect(res.status, `stderr: ${res.stderr}`).toBe(0);
+      expect(rotasSemSondagem(fake)).toEqual([
+        'GET /api/state',
+        'POST /api/panes/pane_1/split',
+        'POST /api/sessions',
+        'GET /api/sessions/sess_novo/scrollback',
+        'POST /api/sessions/sess_novo/script',
+        'GET /api/sessions/sess_novo/reply',
+      ]);
+      expect(fake.reqs.find((r) => r.path.endsWith('/split'))?.body).toEqual({ dir: 'v' });
+      // A marca é o que deixa o PRÓXIMO `ask` achar este painel.
+      expect(fake.reqs.find((r) => r.path === '/api/sessions')?.body).toEqual({
+        paneId: 'pane_2',
+        kind: 'agent',
+        agent: 'claude',
+        tag: 'bridge-ask',
+      });
+      // A TUI recém-nascida engole o que chega antes de ela estar de pé: o
+      // roteiro só sai depois do `sawOutput` + a folga de 500 ms.
+      const roteiro = fake.reqs.find((r) => r.path.endsWith('/script'))!;
+      expect(fake.sawOutputAt).toBeDefined();
+      expect(roteiro.at - fake.sawOutputAt!).toBeGreaterThanOrEqual(450);
+      // E a tela tem que ficar quieta (`ASK_QUIET_MS`, 1,5 s) antes de digitar.
+      const primeiraSondagem = fake.reqs.find((r) => r.path.endsWith('/scrollback'))!;
+      expect(roteiro.at - primeiraSondagem.at).toBeGreaterThanOrEqual(1400);
+      expect(res.stdout).toContain('[sess_novo · claude]');
+      expect(res.stdout).toContain('tudo certo');
+    });
+
+    it('--new --split h com lançamento enfileirado: launch-now e espera o painel ganhar a sessão', async () => {
+      const fake = await abre({ state: comAgy(), queued: true, reply: { ...respostaAgy, sessionId: 'sess_novo' } });
+      const res = await runCli(['ask', '--agent', 'agy', '--new', '--split', 'h', 'Revise'], {
+        ...fake.env,
+        BRIDGE_SESSION: 'sess_chamador',
+      });
+      expect(res.status, `stderr: ${res.stderr}`).toBe(0);
+      expect(rotasSemSondagem(fake)).toEqual([
+        'GET /api/state',
+        'POST /api/panes/pane_1/split',
+        'POST /api/sessions',
+        'POST /api/launcher/launch-now',
+        'GET /api/sessions/sess_novo/scrollback',
+        'POST /api/sessions/sess_novo/script',
+        'GET /api/sessions/sess_novo/reply',
+      ]);
+      expect(fake.reqs.find((r) => r.path.endsWith('/split'))?.body).toEqual({ dir: 'h' });
+      expect(fake.reqs.find((r) => r.path === '/api/sessions')?.body).toMatchObject({ agent: 'antigravity' });
+      expect(fake.reqs.find((r) => r.path.endsWith('/launch-now'))?.body).toEqual({ id: 'launch_1' });
+    });
+
+    it('<sessionId> como alvo: usa a sessão como está, sem olhar o estado', async () => {
+      const fake = await abre();
+      const res = await runCli(['ask', 'sess_0123456789ab', 'olha', 'isto'], fake.env);
+      expect(res.status, `stderr: ${res.stderr}`).toBe(0);
+      expect(rotas(fake)).toEqual([
+        'POST /api/sessions/sess_0123456789ab/script',
+        'GET /api/sessions/sess_0123456789ab/reply',
+      ]);
+      const roteiro = fake.reqs.find((r) => r.path.endsWith('/script'));
+      expect(roteiro?.body).toMatchObject({ steps: [{ prompt: 'olha isto' }] });
+    });
+
+    it('--session <id>; quebra de linha no prompt vira espaço', async () => {
+      const fake = await abre();
+      const res = await runCli(['ask', '--session', 'sess-qualquer', 'linha um\nlinha dois'], fake.env);
+      expect(res.status, `stderr: ${res.stderr}`).toBe(0);
+      const roteiro = fake.reqs.find((r) => r.path === '/api/sessions/sess-qualquer/script');
+      expect(roteiro?.body).toMatchObject({ steps: [{ prompt: 'linha um linha dois' }] });
+    });
+
+    it('resposta com sequência de escape sai limpa no terminal, com a forma intacta', async () => {
+      const fake = await abre({
+        reply: {
+          sessionId: 'sess-qualquer',
+          agent: 'claude',
+          state: 'done',
+          text: 'ok\x1b]0;titulo com espaço\x07 \x1b[31mvermelho\x1b[0m\n+    x\na  |  b\n    recuado',
+        },
+      });
+      const res = await runCli(['ask', '--session', 'sess-qualquer', 'oi'], fake.env);
+      expect(res.status, `stderr: ${res.stderr}`).toBe(0);
+      expect(res.stdout).not.toContain('\x1b');
+      expect(res.stdout).not.toContain('\x07');
+      // Diff, tabela e recuo do outro agente chegam com a forma.
+      expect(res.stdout).toContain('ok vermelho\n+    x\na  |  b\n    recuado');
+    });
+
+    it('sem texto na resposta: diz que o agente não respondeu', async () => {
+      const fake = await abre({ reply: { sessionId: 'sess-qualquer', agent: 'claude', state: 'done', text: null } });
+      const res = await runCli(['ask', '--session', 'sess-qualquer', 'oi'], fake.env);
+      expect(res.status, `stderr: ${res.stderr}`).toBe(0);
+      expect(res.stdout).toContain('o agente terminou sem texto de resposta (sessão sess-qualquer)');
+    });
+
+    it('roteiro abortado: exit 1 com o erro do roteiro, sem pedir a resposta', async () => {
+      const fake = await abre({ aborted: 'cancelled' });
+      const res = await runCli(['ask', '--session', 'sess-qualquer', 'oi'], fake.env);
+      expect(res.status).toBe(1);
+      expect(res.stderr).toContain('roteiro abortado (cancelled)');
+      expect(rotas(fake)).not.toContain('GET /api/sessions/sess-qualquer/reply');
+    });
+
+    it('sem prompt: exit 1 sem chamar o core', async () => {
+      const fake = await abre();
+      const res = await runCli(['ask', '--agent', 'claude'], fake.env);
+      expect(res.status).toBe(1);
+      expect(res.stderr).toContain('bridge ask precisa de um prompt');
+      expect(rotas(fake)).toEqual([]);
+    });
+
+    it('sem alvo e sem --agent: exit 1 com o uso (sem --timeout, que não existe)', async () => {
+      const fake = await abre();
+      const res = await runCli(['ask', 'revise isto'], fake.env);
+      expect(res.status).toBe(1);
+      expect(res.stderr).toContain('uso: bridge ask');
+      expect(res.stderr).not.toContain('--timeout');
+    });
+
+    it('--agent sem valor: exit 1 com o uso, não "agente inválido"', async () => {
+      const fake = await abre();
+      const res = await runCli(['ask', 'oi', '--agent'], fake.env);
+      expect(res.status).toBe(1);
+      expect(res.stderr).toContain('uso: bridge ask');
+      expect(res.stderr).not.toContain('agente inválido');
+      expect(rotas(fake)).toEqual([]);
+    });
+
+    it('sem BRIDGE_SESSION: primeiro workspace, primeiro painel dele; a caixa do --agent não importa', async () => {
+      const fake = await abre({ state: fakeState([]) });
+      const res = await runCli(['ask', '--agent', 'Claude', 'oi'], fake.env);
+      expect(res.status, `stderr: ${res.stderr}`).toBe(0);
+      expect(rotas(fake).slice(0, 3)).toEqual(['GET /api/state', 'POST /api/panes/pane_0/split', 'POST /api/sessions']);
+      expect(fake.reqs.find((r) => r.path === '/api/sessions')?.body).toMatchObject({ agent: 'claude' });
+    });
+
+    it('--workspace escolhe onde procurar a sessão livre', async () => {
+      const fake = await abre({ state: comAgy() });
+      const res = await runCli(['ask', '--agent', 'AGY', '--workspace', 'outro', 'oi'], {
+        ...fake.env,
+        BRIDGE_SESSION: 'sess_chamador',
+      });
+      expect(res.status, `stderr: ${res.stderr}`).toBe(0);
+      expect(rotas(fake)).toEqual([
+        'GET /api/state',
+        'POST /api/sessions/sess-agy-outro-ws/script',
+        'GET /api/sessions/sess-agy-outro-ws/reply',
+      ]);
+    });
+
+    it('sessão marcada em done também está livre e é reaproveitada', async () => {
+      const fake = await abre({
+        state: fakeState([
+          chamador,
+          fakeSession({ id: 'sess-claude-done', agent: 'claude', state: 'done', sawOutput: true, tag: ASK }),
+        ]),
+      });
+      const res = await runCli(['ask', '--agent', 'claude', 'oi'], { ...fake.env, BRIDGE_SESSION: 'sess_chamador' });
+      expect(res.status, `stderr: ${res.stderr}`).toBe(0);
+      expect(rotas(fake)).toContain('POST /api/sessions/sess-claude-done/script');
+      expect(rotas(fake).some((r) => r.endsWith('/split'))).toBe(false);
+    });
+
+    it('agente em done SEM a marca (a conversa do dono) não é reaproveitado → split', async () => {
+      const fake = await abre({
+        state: fakeState([chamador, fakeSession({ id: 'sess-claude-dono', agent: 'claude', state: 'done', sawOutput: true })]),
+      });
+      const res = await runCli(['ask', '--agent', 'claude', 'oi'], { ...fake.env, BRIDGE_SESSION: 'sess_chamador' });
+      expect(res.status, `stderr: ${res.stderr}`).toBe(0);
+      expect(rotas(fake)).not.toContain('POST /api/sessions/sess-claude-dono/script');
+      expect(rotas(fake)).toContain('POST /api/panes/pane_1/split');
+    });
+
+    it('hospedeira em done com o agente alvo nunca é reaproveitada (nem marcada) → split', async () => {
+      const fake = await abre({
+        state: fakeState([
+          chamador,
+          fakeSession({
+            id: 'sess-shell-agy',
+            kind: 'shell',
+            hosted: { agent: 'antigravity' } as Session['hosted'],
+            state: 'done',
+            tag: ASK,
+          }),
+        ]),
+      });
+      const res = await runCli(['ask', '--agent', 'agy', 'oi'], { ...fake.env, BRIDGE_SESSION: 'sess_chamador' });
+      expect(res.status, `stderr: ${res.stderr}`).toBe(0);
+      expect(rotas(fake)).not.toContain('POST /api/sessions/sess-shell-agy/script');
+      expect(rotas(fake)).toContain('POST /api/panes/pane_1/split');
+    });
+
+    it('sessão nova que morre antes de falar (session.exited): a espera acaba com erro, sem roteiro nem resposta', async () => {
+      const fake = await abre({ state: fakeState([chamador]), exitBeforeOutput: true });
+      const res = await runCli(['ask', '--agent', 'claude', 'oi'], { ...fake.env, BRIDGE_SESSION: 'sess_chamador' }, 10000);
+      expect(res.status).toBe(1);
+      expect(res.stderr).toContain('roteiro abortado (exited)');
+      expect(rotas(fake)).not.toContain('POST /api/sessions/sess_novo/script');
+      expect(rotas(fake)).not.toContain('GET /api/sessions/sess_novo/reply');
+    });
+
+    it('turno que acaba em idle (USER_CANCELED do agy) termina o ask com o texto', async () => {
+      const fake = await abre({ targetStates: ['running', 'idle'] });
+      const res = await runCli(['ask', '--session', 'sess-qualquer', 'oi'], fake.env);
+      expect(res.status, `stderr: ${res.stderr}`).toBe(0);
+      expect(res.stdout).toContain('tudo certo');
+    });
+
+    it('sessão alvo vai a stuck → erro, roteiro cancelado, sem pedir a resposta', async () => {
+      const fake = await abre({ targetStates: ['running', 'stuck'] });
+      const res = await runCli(['ask', '--session', 'sess-qualquer', 'oi'], fake.env, 10000);
+      expect(res.status).toBe(1);
+      expect(res.stderr).toContain('roteiro abortado (stuck)');
+      expect(rotas(fake)).toContain('DELETE /api/sessions/sess-qualquer/script');
+      expect(rotas(fake)).not.toContain('GET /api/sessions/sess-qualquer/reply');
+    });
+
+    it('prompt que começa com `!` ganha um espaço (no Claude Code é modo bash)', async () => {
+      const fake = await abre();
+      const res = await runCli(['ask', '--session', 'sess-qualquer', '!rm', '-rf', 'x'], fake.env);
+      expect(res.status, `stderr: ${res.stderr}`).toBe(0);
+      const roteiro = fake.reqs.find((r) => r.path === '/api/sessions/sess-qualquer/script');
+      expect(roteiro?.body).toMatchObject({ steps: [{ prompt: ' !rm -rf x' }] });
+    });
+
+    it('--agent fora da lista: exit 1 dizendo qual', async () => {
+      const fake = await abre();
+      const res = await runCli(['ask', '--agent', 'xyz', 'oi'], fake.env);
+      expect(res.status).toBe(1);
+      expect(res.stderr).toContain('agente inválido: xyz');
+      expect(rotas(fake)).toEqual([]);
     });
   });
 });

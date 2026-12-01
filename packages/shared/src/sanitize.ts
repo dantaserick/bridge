@@ -97,13 +97,23 @@ const ANY_CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060
  * ausente usa `DISPLAY_MAX`; valor não positivo devolve string vazia. Entrada
  * que não é string devolve string vazia — o chamador costuma vir de um
  * payload, onde `model` pode ser um número.
+ *
+ * `keepSpaces` pula o colapso de espaços e o corte da indentação
+ * inicial: é pra texto com FORMA (a resposta de outro agente no `bridge ask`,
+ * com diff, tabela alinhada e código recuado), sanitizado linha a linha por
+ * quem chama. Escape, controle, caractere de formato e teto valem igual; só o
+ * espaço do fim da linha sai, que não desenha nada.
  */
-export function sanitizeDisplay(value: unknown, max: number = DISPLAY_MAX): string {
+export function sanitizeDisplay(
+  value: unknown,
+  max: number = DISPLAY_MAX,
+  opts: { keepSpaces?: boolean } = {},
+): string {
   if (typeof value !== 'string' || value.length === 0) return '';
   const limit = Number.isFinite(max) ? Math.floor(max) : DISPLAY_MAX;
   if (limit <= 0) return '';
 
-  const clean = value
+  const stripped = value
     .replace(OSC, '')
     .replace(OSC_C1, '')
     .replace(CSI, '')
@@ -111,9 +121,8 @@ export function sanitizeDisplay(value: unknown, max: number = DISPLAY_MAX): stri
     .replace(ESC_OTHER, '')
     .replace(CONTROL_SPACE, ' ')
     .replace(CONTROL_REST, '')
-    .replace(FORMAT, '')
-    .replace(/ {2,}/g, ' ')
-    .trim();
+    .replace(FORMAT, '');
+  const clean = opts.keepSpaces ? stripped.trimEnd() : stripped.replace(/ {2,}/g, ' ').trim();
 
   if (clean.length <= limit) return clean;
   if (limit === 1) return '…';

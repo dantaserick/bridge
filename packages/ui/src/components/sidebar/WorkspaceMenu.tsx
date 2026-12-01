@@ -9,8 +9,9 @@ export type { CloseReason } from './PopoverMenu.js';
 
 /** O que o menu pede; quem executa é o `App` (as ações de `actions.ts`). */
 export type WorkspaceMenuAction =
-  /** Aba nova neste workspace com um Claude Code / um shell dentro. */
+  /** Aba nova neste workspace com um Claude Code / um Antigravity / um shell dentro. */
   | 'newClaude'
+  | 'newAntigravity'
   | 'newShell'
   | 'diff'
   | 'merge'
@@ -109,6 +110,8 @@ export function menuItems(workspace: Workspace, lang: Language, ctx: MenuContext
   if (!ctx.missing) {
     items.push(
       { action: 'newClaude', label: tUi(lang, 'menu.novoClaude'), title: tUi(lang, 'menu.novoClaude.titulo') },
+      // Pedido do dono (22/10/2026): o mesmo atalho de menu pro Antigravity.
+      { action: 'newAntigravity', label: tUi(lang, 'menu.novoAntigravity'), title: tUi(lang, 'menu.novoAntigravity.titulo') },
       { action: 'newShell', label: tUi(lang, 'menu.novoTerminal'), title: tUi(lang, 'menu.novoTerminal.titulo') },
     );
   }

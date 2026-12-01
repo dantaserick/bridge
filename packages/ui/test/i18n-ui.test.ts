@@ -199,18 +199,13 @@ describe('sidebar em en', () => {
     }
   });
 
-});
-
-// ---------------------------------------------------------- abas e painel
-
-describe('barra de abas e painel vazio em en', () => {
   it('as dicas e os botões do painel vazio', () => {
     const grupos = hintGroups(DEFAULT_KEYBINDINGS as Keybindings, EN);
     expect(grupos.map((g) => g.label)).toEqual(['split', 'move', 'usage', 'close pane']);
     expect(grupos[0]?.buttons[0]?.title).toBe(`${keyActionLabel('pane.splitV', EN)} (Ctrl+Shift+D)`);
 
-    expect(emptyPaneActions(EN).map((a) => a.label)).toEqual(['Open shell', 'Open Claude Code', 'Close pane']);
-    expect(emptyPaneActions(PT).map((a) => a.label)).toEqual(['Abrir shell', 'Abrir Claude Code', 'Fechar painel']);
+    expect(emptyPaneActions(EN).map((a) => a.label)).toEqual(['Open shell', 'Open Claude Code', 'Open Antigravity', 'Close pane']);
+    expect(emptyPaneActions(PT).map((a) => a.label)).toEqual(['Abrir shell', 'Abrir Claude Code', 'Abrir Antigravity', 'Fechar painel']);
   });
 
   it('a ação sem atalho diz isso no idioma certo', () => {

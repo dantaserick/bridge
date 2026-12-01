@@ -1,13 +1,16 @@
 // `Notification` NÃO entra aqui: o nome é o da API do browser usada nos toasts.
 import { DEFAULT_STORED_CONFIG } from '@bridge/shared';
 import type {
+  AgentId,
   BridgeConfig,
+  BridgeEvent,
   EnvironmentInfo,
   HelloState,
   KeybindingsResponse,
   LauncherStatus,
   QueuedLaunch,
   Session,
+  UsageAgent,
   UsageLimitWindow,
   UsageReport,
 } from '@bridge/shared';
@@ -54,6 +57,7 @@ import { FOCUS_HEARTBEAT_MS, shouldHeartbeat } from './focus.js';
 import { LanguageProvider, tUi, uiLanguage, useT } from './i18n.js';
 import { useKeybindings } from './keys.js';
 import {
+  agentShortcut,
   restoreHintBanner,
   restoreResumeBanner,
   bannerFor,
@@ -66,13 +70,13 @@ import {
   resumeFailureMessage,
 } from './restore.js';
 import { shouldAutoInjectRecap, showsRecapBanner } from './recap.js';
-import { adoptableTabs, parseSplitAction, splitMenuItems } from './paneModel.js';
+import { adoptableTabs, paneQueuePosition, parseSplitAction, splitMenuItems } from './paneModel.js';
 import type { SplitMenuAction } from './paneModel.js';
 import { sessionLabel, stateCount } from './sidebarModel.js';
 import { expandWorkspace, readGroupPrefs, writeGroupPrefs } from './sidebarPrefs.js';
 import type { GroupPrefs } from './sidebarPrefs.js';
-import { activeTabId, emptyUiState, leavesOf, reduce, sessionForPane, workspaceTabs } from './state.js';
-import { DEFAULT_USAGE_PERIOD, touchesReport, usageQuery } from './usageModel.js';
+import { activeTabId, emptyUiState, leavesOf, reduce, replaysOverSnapshot, sessionForPane, workspaceTabs } from './state.js';
+import { DEFAULT_USAGE_PERIOD, panelAgent, showAgentToggle, touchesReport, usageQuery } from './usageModel.js';
 import type { UsagePeriod } from './usageModel.js';
 import type { UiAction, UiState } from './state.js';
 import { bridgeWs } from './ws.js';
@@ -174,6 +178,15 @@ function StatusStrip({
   );
 }
 
+/**
+ * `POST /api/usage/limits/refresh` — pede ao core uma leitura nova do `/usage`
+ * do `agy`. Fogo e esquece: o resultado volta por `usage.changed`, e o 404
+ * (`agy-not-installed`) só quer dizer que não há o que ler.
+ */
+function refreshAgyLimits(): void {
+  void api('/api/usage/limits/refresh', { method: 'POST' }).catch(() => undefined);
+}
+
 export function App(): JSX.Element {
   const [token, setTokenState] = useState<string | undefined>();
   const [needsToken, setNeedsToken] = useState(false);
@@ -237,6 +250,13 @@ export function App(): JSX.Element {
   const [usagePeriod, setUsagePeriod] = useState<UsagePeriod>(DEFAULT_USAGE_PERIOD);
   const [usageBusy, setUsageBusy] = useState(false);
   /**
+   * De qual agente o painel fala, e os adaptadores que o core
+   * conhece (`GET /api/adapters`, buscado ao abrir o painel): é o que decide se
+   * o seletor "Claude | Antigravity" aparece.
+   */
+  const [usageAgent, setUsageAgent] = useState<UsageAgent>('claude');
+  const [usageAdapters, setUsageAdapters] = useState<{ id: string; available: { ok: boolean } }[] | undefined>();
+  /**
    * O `{ files, entries, days }` da última releitura. Fica aqui (e não no
    * estado do core) porque é o retorno de UMA ação do dono: ele merece ver o
    * que o botão fez, e o número não descreve o estado do app.
@@ -254,6 +274,8 @@ export function App(): JSX.Element {
   usageOpenRef.current = usageOpen;
   const usagePeriodRef = useRef(usagePeriod);
   usagePeriodRef.current = usagePeriod;
+  const usageAgentRef = useRef(usageAgent);
+  usageAgentRef.current = usageAgent;
   const [sidebarWidth, setSidebarWidth] = useState(storedSidebarWidth);
   const [address, setAddress] = useState(() => (typeof location === 'undefined' ? '' : location.host));
 
@@ -390,6 +412,18 @@ export function App(): JSX.Element {
   const fetchSeqRef = useRef(0);
 
   /**
+   * Eventos `session.*` que chegaram pelo WS desde que o `GET /api/state` MAIS
+   * NOVO saiu. O guard de sequência acima só protege contra resposta de pedido
+   * velho; ele não vê o caso em que o core montou o snapshot do pedido novo
+   * ANTES de um evento que o WS já entregou (flake do cenário "fila" do e2e:
+   * o shell do painel recém-dividido sumia da UI de vez). A resposta é
+   * aplicada como `snapshot`, que reaplica estes eventos em ordem por cima.
+   * `undefined` = nenhum `GET` em voo, e aí nada é guardado (senão o buffer
+   * cresceria com cada `session.state` entre um snapshot e outro).
+   */
+  const sessionEventsDuringFetchRef = useRef<BridgeEvent[] | undefined>(undefined);
+
+  /**
    * O `GET /api/config` da subida, em voo. O `restorePanes` espera por ele
    * antes de decidir entre retomar o Claude e cair pro shell — ver o comentário
    * lá. Resolve com `undefined` quando a rota falha (core velho, rede): o
@@ -399,12 +433,17 @@ export function App(): JSX.Element {
 
   const fetchState = useCallback(async (): Promise<void> => {
     const seq = ++fetchSeqRef.current;
+    // Zera a cada pedido novo: o que veio antes dele já está no snapshot.
+    sessionEventsDuringFetchRef.current = [];
     try {
       const s = await api<HelloState>('/api/state');
       if (seq !== fetchSeqRef.current) return;
-      dispatchRaw({ type: 'hello', state: s });
+      dispatchRaw({ type: 'snapshot', state: s, during: sessionEventsDuringFetchRef.current ?? [] });
+      sessionEventsDuringFetchRef.current = undefined;
       setLastError(undefined);
     } catch (err) {
+      // Pedido mais novo falhou: não há snapshot pra receber o buffer.
+      if (seq === fetchSeqRef.current) sessionEventsDuringFetchRef.current = undefined;
       if (err instanceof ApiError && err.status === 401) {
         clearToken();
         return;
@@ -423,10 +462,10 @@ export function App(): JSX.Element {
    * três pedidos em voo, e só o último pode chegar na tela.
    */
   const usageSeqRef = useRef(0);
-  const fetchUsage = useCallback(async (period: UsagePeriod): Promise<void> => {
+  const fetchUsage = useCallback(async (period: UsagePeriod, agent: UsageAgent): Promise<void> => {
     const seq = ++usageSeqRef.current;
     try {
-      const report = await api<UsageReport>(`/api/usage?${usageQuery(period)}`);
+      const report = await api<UsageReport>(`/api/usage?${usageQuery(period, agent)}`);
       if (seq !== usageSeqRef.current) return;
       dispatchRaw({ type: 'setUsage', value: report });
     } catch {
@@ -580,11 +619,26 @@ export function App(): JSX.Element {
     );
     if (entries.length === 0) return;
 
+    /**
+     * A dica diz o agente QUE O PAINEL TINHA e o atalho dele de
+     * agora (o do `keybindings.json`). O agente sai do `lastAgent` do painel,
+     * o mesmo campo de onde o `panesToRestore` tira o `resume.agent`; banco
+     * antigo sem ele é Claude, como lá.
+     */
+    const agentOf = (paneId: string): AgentId => state.layout.panes.find((p) => p.id === paneId)?.lastAgent ?? 'claude';
+    const hintBanner = (paneId: string): string => {
+      const agent = agentOf(paneId);
+      return restoreHintBanner(langRef.current, agent, agentShortcut(agent, stateRef.current.keybindings));
+    };
+
     for (const entry of entries) {
       restoringPanesRef.current.add(entry.paneId);
       if (entry.resume)
-        pendingHintPanesRef.current.set(entry.paneId, restoreResumeBanner(langRef.current, entry.resume.sessionId));
-      else if (entry.hint) pendingHintPanesRef.current.set(entry.paneId, restoreHintBanner(langRef.current));
+        pendingHintPanesRef.current.set(
+          entry.paneId,
+          restoreResumeBanner(langRef.current, entry.resume.agent, entry.resume.sessionId),
+        );
+      else if (entry.hint) pendingHintPanesRef.current.set(entry.paneId, hintBanner(entry.paneId));
     }
 
     /** Primeiro resume que falhou — ver `pickRestoreMessage`. */
@@ -604,7 +658,7 @@ export function App(): JSX.Element {
       entries.map(async (entry) => {
         try {
           if (entry.resume) {
-            const banner = restoreResumeBanner(langRef.current, entry.resume.sessionId);
+            const banner = restoreResumeBanner(langRef.current, entry.resume.agent, entry.resume.sessionId);
             try {
               const created = await api<Session | QueuedLaunch>('/api/sessions', {
                 method: 'POST',
@@ -644,8 +698,8 @@ export function App(): JSX.Element {
               // dica antiga, e a faixa conta o motivo. A mensagem é guardada em
               // vez de exibida na hora porque o shell de queda pode falhar
               // logo em seguida, e aí o agregado passaria por cima dela.
-              resumeMessage ??= resumeFailureMessage(err, langRef.current);
-              pendingHintPanesRef.current.set(entry.paneId, restoreHintBanner(langRef.current));
+              resumeMessage ??= resumeFailureMessage(err, langRef.current, entry.resume.agent);
+              pendingHintPanesRef.current.set(entry.paneId, hintBanner(entry.paneId));
             }
           }
 
@@ -657,7 +711,7 @@ export function App(): JSX.Element {
           // promoveu essa sessão (idempotente — `promoteRestoredSession` já
           // ignora id repetido); é o caminho de fallback quando o evento chega
           // depois da resposta em vez de antes (ordem não é garantida).
-          if (entry.hint) promoteRestoredSession(session.id, restoreHintBanner(langRef.current));
+          if (entry.hint) promoteRestoredSession(session.id, hintBanner(entry.paneId));
         } finally {
           // Painel na fila mantém a dica pendente: ela é reivindicada pelo
           // `session.created` que chega quando o lançamento sair da fila.
@@ -685,6 +739,11 @@ export function App(): JSX.Element {
   const dispatch = useCallback(
     (action: UiAction) => {
       dispatchRaw(action);
+
+      // Só com um `GET /api/state` em voo — ver `sessionEventsDuringFetchRef` e `replaysOverSnapshot`.
+      if (action.type === 'event' && replaysOverSnapshot(action.event)) {
+        sessionEventsDuringFetchRef.current?.push(action.event);
+      }
 
       if (action.type === 'hello') {
         /**
@@ -751,7 +810,7 @@ export function App(): JSX.Element {
       if (action.type === 'event' && action.event.type === 'usage.changed') {
         const touched = action.event.dailyTouched;
         if (usageOpenRef.current && touchesReport(stateRef.current.usage, touched)) {
-          void fetchUsage(usagePeriodRef.current);
+          void fetchUsage(usagePeriodRef.current, usageAgentRef.current);
         }
       }
 
@@ -775,6 +834,7 @@ export function App(): JSX.Element {
         const revealId = action.event.id;
         run(depsRef.current, 'session.reveal', () => revealSession(depsRef.current, revealId));
       }
+
     },
     [fetchState, restorePanes, promoteRestoredSession, postFocus, fetchUsage],
   );
@@ -896,8 +956,42 @@ export function App(): JSX.Element {
       dispatchRaw({ type: 'setUsage', value: undefined });
       return;
     }
-    void fetchUsage(usagePeriod);
-  }, [token, usageOpen, usagePeriod, fetchUsage]);
+    void fetchUsage(usagePeriod, usageAgent);
+  }, [token, usageOpen, usagePeriod, usageAgent, fetchUsage]);
+
+  /**
+   * Ao abrir o painel: os adaptadores (o `agy` está instalado?) e, se ele
+   * abriu já no Antigravity, uma leitura nova dos limites — o core segura uma
+   * por minuto, então reabrir à toa não vira um processo do `agy` por clique.
+   */
+  useEffect(() => {
+    if (!token || !usageOpen) return;
+    void api<{ id: string; available: { ok: boolean } }[]>('/api/adapters')
+      .then(setUsageAdapters)
+      .catch(() => {
+        // Core sem a rota: o seletor ainda aparece se houver janela do `agy`.
+      });
+    if (usageAgentRef.current === 'antigravity') refreshAgyLimits();
+  }, [token, usageOpen]);
+
+  /**
+   * Trocar de agente zera o relatório na tela ("Somando…") antes do GET: os
+   * números do Claude embaixo do botão "Antigravity" seriam uma mentira de
+   * meio segundo. No Antigravity também pede limites frescos.
+   */
+  const onUsageAgentChange = useCallback((agent: UsageAgent) => {
+    if (agent === usageAgentRef.current) return;
+    dispatchRaw({ type: 'setUsage', value: undefined });
+    setUsageAgent(agent);
+    if (agent === 'antigravity') refreshAgyLimits();
+  }, []);
+
+  /** O seletor "Claude | Antigravity" do painel; sumindo com o painel no Antigravity, ele volta pro Claude. */
+  const usageShowAgents = showAgentToggle(usageAdapters, state.usageLimits);
+  useEffect(() => {
+    const shown = panelAgent(usageAgent, usageShowAgents);
+    if (usageOpen && shown !== usageAgent) onUsageAgentChange(shown);
+  }, [usageOpen, usageAgent, usageShowAgents, onUsageAgentChange]);
 
   /** `POST /api/usage/rescan` — o CTA do estado vazio e o botão das configurações. */
   const onUsageRescan = useCallback(() => {
@@ -906,7 +1000,7 @@ export function App(): JSX.Element {
     void api<{ files: number; entries: number; days: number }>('/api/usage/rescan', { method: 'POST' })
       .then(async (result) => {
         setUsageRescanResult(result);
-        await fetchUsage(usagePeriodRef.current);
+        await fetchUsage(usagePeriodRef.current, usageAgentRef.current);
       })
       .catch((err: unknown) => setStatus(err instanceof Error ? err.message : String(err)))
       .finally(() => setUsageBusy(false));
@@ -1057,8 +1151,9 @@ export function App(): JSX.Element {
       openWorkspaceFolder(current, workspaceId);
       return;
     }
-    if (action === 'newClaude' || action === 'newShell') {
-      run(current, lock, () => newTabWithSession(current, workspaceId, action === 'newClaude' ? 'agent' : 'shell'));
+    if (action === 'newClaude' || action === 'newAntigravity' || action === 'newShell') {
+      const agent = action === 'newAntigravity' ? 'antigravity' : 'claude';
+      run(current, lock, () => newTabWithSession(current, workspaceId, action === 'newShell' ? 'shell' : 'agent', agent));
       return;
     }
     if (action === 'diff') {
@@ -1191,12 +1286,6 @@ export function App(): JSX.Element {
   }, [state.sessions, state.config, dismissedRecap, injectedRecap, onRecap]);
 
   /**
-   * Abrir shell (Enter e botão) ou Claude Code (botão) NESTE painel. O botão do
-   * Claude não passa pelo `agent.claude`: aquele mira o painel focado e
-   * dividiria se ele estivesse ocupado, o que não é o que o botão de um painel
-   * vazio promete.
-   */
-  /**
    * Menu "Dividir" do cabeçalho do painel: split vazio ou adoção de uma aba
    * (pedido do dono, 10/09/2026). Trava por painel, como o ✕.
    */
@@ -1208,15 +1297,23 @@ export function App(): JSX.Element {
     );
   }, []);
 
+  /**
+   * Abrir shell (Enter e botão) ou um agente (botões do Claude Code e do
+   * Antigravity) NESTE painel. Os botões não passam pelo `agent.claude`/
+   * `agent.antigravity`: aqueles miram o painel focado e dividiriam se ele
+   * estivesse ocupado, o que não é o que o botão de um painel vazio promete.
+   * A trava de agente é uma só por painel: um painel recebe uma sessão, então
+   * Claude e Antigravity disputando o mesmo painel é a mesma intenção dupla.
+   */
   const onCreateInPane = useCallback(
-    (paneId: string, kind: 'shell' | 'agent') => {
+    (paneId: string, kind: 'shell' | 'agent', agent: AgentId = 'claude') => {
       const current = depsRef.current;
-      const lock = kind === 'agent' ? (`pane.openClaude:${paneId}` as const) : (`pane.openShell:${paneId}` as const);
+      const lock = kind === 'agent' ? (`pane.openAgent:${paneId}` as const) : (`pane.openShell:${paneId}` as const);
       if (current.inflight.has(lock)) return;
       markCreating(paneId, true);
       run(current, lock, async () => {
         try {
-          if (kind === 'agent') await createSessionInPane(current, paneId, 'agent', 'claude');
+          if (kind === 'agent') await createSessionInPane(current, paneId, 'agent', agent);
           else await openShell(current, paneId);
         } finally {
           // Também no erro: o painel continua vazio e os botões voltam.
@@ -1301,9 +1398,12 @@ export function App(): JSX.Element {
         onSplit={(action) => onPaneSplit(pane.id, action)}
         onFocus={() => onFocusPane(pane.id)}
         onOpenShell={() => onCreateInPane(pane.id, 'shell')}
-        onOpenClaude={() => onCreateInPane(pane.id, 'agent')}
+        onOpenAgent={(agent) => onCreateInPane(pane.id, 'agent', agent)}
         onClose={() => onClosePane(pane.id)}
         creating={creatingPanes.has(pane.id)}
+        // Agente ENFILEIRADO neste painel: o pendente é achado pelo `paneId`
+        // no status agregado do escalonador.
+        queuePosition={paneQueuePosition(state.launcher, pane.id)}
         // Dor verificada #3: quem decide se a faixa aparece é o `recap.ts`.
         resumeFresh={showsRecapBanner(session, dismissedRecap)}
         recapBusy={session ? recapBusy.has(session.id) : false}
@@ -1316,6 +1416,8 @@ export function App(): JSX.Element {
         terminalFontFamily={state.config?.terminal.fontFamily}
         terminalFontSize={state.config?.terminal.fontSize}
         terminalMouseReporting={state.config?.sessions.mouseClicks ?? DEFAULT_STORED_CONFIG.sessions.mouseClicks}
+        // A faixa de painel encerrado mostra o atalho ATUAL do agente dele.
+        keybindings={state.keybindings}
       />
     );
   }
@@ -1490,6 +1592,10 @@ export function App(): JSX.Element {
             scanning={state.usageScanning}
             rescanResult={usageRescanResult}
             onClose={() => setUsageOpen(false)}
+            agent={usageAgent}
+            onAgentChange={onUsageAgentChange}
+            showAgents={usageShowAgents}
+            limits={state.usageLimits}
           />
         )}
         {settingsOpen && (
@@ -1498,6 +1604,7 @@ export function App(): JSX.Element {
             scanning={state.usageScanning}
             keybindings={state.keybindings}
             keybindingProblems={state.keybindingProblems}
+            version={state.version}
             onClose={() => setSettingsOpen(false)}
             // O `config.changed` do `/ws` chega logo em seguida com o mesmo
             // objeto; guardar aqui também é o que faz o terminal mudar de fonte

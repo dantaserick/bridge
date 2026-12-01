@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 'use strict';
 
-// Shim invocado pelo Claude Code a cada hook/statusline. Roda dentro do
-// processo do agente: NUNCA pode travar, nunca pode escrever lixo em stderr
-// que confunda o agente, e nunca pode sair com código != 0 — por contrato,
-// qualquer falha (rede, porta fechada, timeout, JSON quebrado) vira um
-// `{}` silencioso (ou linha vazia no StatusLine) e `exit(0)`.
+// Shim invocado pelo Claude Code (e pelo Antigravity) a cada hook/statusline.
+// Roda dentro do processo do agente: NUNCA pode travar, nunca pode escrever
+// lixo em stderr que confunda o agente, e nunca pode sair com código != 0 —
+// por contrato, qualquer falha (rede, porta fechada, timeout, JSON quebrado)
+// vira um `{}` silencioso (ou linha vazia no StatusLine) e `exit(0)`.
 
 const http = require('node:http');
 
@@ -46,15 +46,30 @@ function readStdin() {
 }
 
 function main() {
-  const sessionId = process.argv[2];
+  // `@env`: o agy lê UM `hooks.json` global, sem
+  // `--settings` por invocação, então a linha gravada lá não pode carregar o
+  // id da sessão — ela leva o token `@env`, e o id vem do `BRIDGE_SESSION`
+  // que o agy herdou do PTY do Bridge. Num agy aberto num terminal comum a
+  // variável não existe: cai no `if` abaixo e sai a resposta neutra na hora,
+  // sem rede, e o agy do dono segue como se o hook nem existisse.
+  const rawSessionId = process.argv[2];
+  const sessionId = rawSessionId === '@env' ? process.env.BRIDGE_SESSION : rawSessionId;
   const event = process.argv[3];
   const isStatusLine = event === 'StatusLine';
+  // Resposta neutra. No `PreToolUse` do Antigravity (`@env`) o `decision` é
+  // OBRIGATÓRIO: medido em 21/10/2026 com o agy 1.4.2, `{}` vira "tool call
+  // denied by pre-tool hook" — e o `hooks.json` é global, então isso travava
+  // toda ferramenta de todo agy, dentro ou fora do Bridge. `ask` devolve a
+  // decisão à política do próprio agy (o `read_file` passou sem pergunta,
+  // medido); `allow` pularia a aprovação do dono, por isso nunca.
+  const isAgyPreTool = rawSessionId === '@env' && event === 'PreToolUse';
+  const neutral = isAgyPreTool ? '{"decision":"ask"}' : '{}';
 
   const exitOk = (out) => {
     if (out) process.stdout.write(out);
     process.exit(0);
   };
-  const exitFail = () => exitOk(isStatusLine ? '' : '{}');
+  const exitFail = () => exitOk(isStatusLine ? '' : neutral);
 
   const port = process.env.BRIDGE_PORT;
   const token = process.env.BRIDGE_TOKEN;
@@ -102,14 +117,20 @@ function main() {
             }
             if (text) {
               try {
-                JSON.parse(text);
+                const parsed = JSON.parse(text);
+                // O core libera com `{}` (formato do Claude): no agy isso é deny.
+                if (isAgyPreTool && !(parsed && typeof parsed.decision === 'string')) {
+                  exitOk(neutral);
+                  return;
+                }
                 exitOk(text);
                 return;
               } catch {
                 // corpo não é JSON válido — cai no {} abaixo.
               }
             }
-            exitOk('{}');
+            // Corpo vazio ou inválido: a resposta neutra (ver `neutral`).
+            exitOk(neutral);
           });
         },
       );
@@ -135,6 +156,7 @@ function main() {
 try {
   main();
 } catch {
-  process.stdout.write(process.argv[3] === 'StatusLine' ? '' : '{}');
+  const ev = process.argv[3];
+  process.stdout.write(ev === 'StatusLine' ? '' : process.argv[2] === '@env' && ev === 'PreToolUse' ? '{"decision":"ask"}' : '{}');
   process.exit(0);
 }

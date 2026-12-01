@@ -2,12 +2,14 @@ import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Fastify from 'fastify';
-import { currentSystemLocale, resolveLanguage, sanitizeDisplay } from '@bridge/shared';
+import { currentSystemLocale, resolveLanguage, sanitizeDisplay, t } from '@bridge/shared';
 import type { Language } from '@bridge/shared';
 import type { FastifyInstance } from 'fastify';
 import { registerApp } from './api/app.js';
 import { adapters } from './adapters/index.js';
-import { configureClaudeAdapter } from './adapters/claude.js';
+import { ensureAntigravityBridgeHooks, resolveAntigravityBin, summarizeAntigravityTool } from './adapters/antigravity.js';
+import { configureClaudeAdapter, detailThinking, detailWaiting } from './adapters/claude.js';
+import { createAgyPermissionWatcher, type AgyCommand } from './agyPermission.js';
 import { resolveHostedTarget } from './adapters/hosted.js';
 import { shellLaunch } from './adapters/shell.js';
 import type { AgentAdapter, LaunchCtx } from './adapters/types.js';
@@ -42,8 +44,9 @@ import { Notifications } from './notifications.js';
 import type { BridgeConfig, BridgeConfigPatch, Profile } from './profile.js';
 import { clearInstance, loadProfile, mergeConfig, newToken, writeConfig, writeInstance } from './profile.js';
 import { PtyHost } from './pty.js';
-import type { RecapResult } from './recap.js';
-import { readRecap } from './recap.js';
+import { claudeDeclinedIn, inputKeepsQuestion } from './question.js';
+import type { RecapReadOpts, RecapResult } from './recap.js';
+import { lastAssistantTextOf, readRecap } from './recap.js';
 import {
   detailServerLimited,
   SERVER_LIMIT_TTL_MS,
@@ -52,17 +55,23 @@ import {
 } from './serverLimit.js';
 import { asRecord, asString } from './adapters/payload.js';
 import { checkScope as checkScopeOf, scopeDenyReply, scopeRootOf, violationPath } from './scopeGuard.js';
+import type { ScopeRoot } from './scopeGuard.js';
+import { ScriptRunner } from './scriptRunner.js';
 import { Sessions } from './sessions.js';
 import type { Usage } from './usage/index.js';
 import { createUsage } from './usage/index.js';
 import type { UsagePoller } from './usagePoller.js';
 import { startUsagePoller } from './usagePoller.js';
+import { createAgyLimitsReader, runAgyUsage, type AgyLimitsReader } from './usage/agyLimits.js';
 
 /**
  * Teto do ECO de um id/valor vindo do pedido em mensagem de erro (BU-16). A
  * CLI imprime `error` do servidor CRU no terminal — ver `api/routes.ts`.
  */
 const ECHO_MAX = 120;
+
+/** O título do terminal (OSC 0 ou 2, terminado por BEL ou ST). Ver `Sessions.noteTitle`. */
+const OSC_TITLE = /\x1b\][02];([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
 
 export interface CoreDeps {
   profile: Profile;
@@ -115,6 +124,15 @@ export interface CoreDeps {
   /** O poller de transcripts desta instância. `undefined` só durante a montagem. */
   usagePoller?: UsagePoller;
   /**
+   * Os limites de cota do Antigravity (0.22.0): a agenda de leitura do
+   * `agy -p /usage`. Quem chama é o boot, o `Stop` de sessão `agy`, o timer de
+   * 5 min e `POST /api/usage/limits/refresh`; a trava de uma leitura em voo e
+   * 60 s entre leituras mora no leitor.
+   */
+  agyLimits: AgyLimitsReader;
+  /** O `agy` está instalado (caminho absoluto resolvido)? É o 404 da rota de refresh. */
+  agyInstalled: () => boolean;
+  /**
    * O escalonador de lançamentos de agente (dor verificada #1): teto de
    * concorrência, jitter da rajada, backoff enquanto o servidor estrangula, e
    * a fila que o `POST /api/sessions` responde com 202. Em MEMÓRIA — uma fila
@@ -122,6 +140,22 @@ export interface CoreDeps {
    * está esperando.
    */
   launcher: Launcher<CreateSessionInput, Session>;
+  /**
+   * Os roteiros em curso (o `bridge ask` manda o pedido como roteiro de um
+   * passo). Um por core (ele guarda um roteiro por sessão) e em MEMÓRIA:
+   * ressuscitar um roteiro na próxima subida digitaria prompts num terminal
+   * que ninguém está olhando.
+   */
+  scriptRunner: ScriptRunner;
+  /**
+   * O DONO mandou `data` pro terminal desta sessão (`/ws` do desktop ou
+   * `POST /input` da CLI). Ponto único da regra de entrada: apaga
+   * a pergunta pendente — o Claude redesenha só as células que mudam, então a
+   * tela não diz se a tecla dele já marcou opção ou avançou o diálogo, e o
+   * estado "aguardando você" mentiria. Foco e mouse andando sem botão não
+   * apagam (`inputKeepsQuestion`).
+   */
+  noteUserInput(sessionId: string, data: string): void;
   /** Pasta do build da UI servida como estático em `/`; undefined = sem UI. */
   uiDir?: string;
   /**
@@ -174,6 +208,14 @@ export interface CoreOptions {
    * inalcançável. Em produção fica no default (`execFile` de verdade).
    */
   environmentRunner?: Runner;
+  /**
+   * 0.22.0 — o `agy` dos limites do Antigravity. Em teste (`VITEST`), omitido
+   * vira o literal relativo `agy.cmd` ("não instalado"): o `agy` existe na
+   * máquina do dono, e nenhum teste pode rodar o `/usage` dele.
+   */
+  agyBin?: () => string;
+  /** Só teste: o spawn do `/usage` (o default é `runAgyUsage`). */
+  agyUsageRun?: (bin: string) => Promise<string>;
 }
 
 export interface CreateSessionInput {
@@ -196,6 +238,8 @@ export interface CreateSessionInput {
    * com o `lastAgentSessionId` que o painel guardou.
    */
   resume?: string;
+  /** Marca de quem abriu (ver `Session.tag`). */
+  tag?: string;
   /**
    * O painel pode estar com um SHELL vivo: em vez de `PaneBusyError`, esse
    * shell é encerrado e a sessão nova ocupa o painel. É o `bridge resume`
@@ -222,12 +266,22 @@ export interface CreateWorkspaceInput {
    * `shell` da configuração global.
    */
   environment?: SessionEnvironment;
+  /**
+   * Sobe o agente no primeiro painel, na MESMA chamada (achado do cenário 9
+   * do e2e). Em duas chamadas (`POST /api/workspaces` + `POST /api/sessions`)
+   * o painel passa o intervalo entre elas vazio e sem reserva, e a
+   * restauração de qualquer UI aberta tem todo o direito de pôr um shell
+   * nele. Com o agente aqui, o painel nasce reservado (`openWorkspace`).
+   */
+  agent?: AgentId;
 }
 
 export interface CreatedWorkspace {
   workspace: Workspace;
   tab: Tab;
   pane: Pane;
+  /** Só com `agent` no pedido, e só se ele subiu (ver `launchFirstAgent`). */
+  session?: Session;
 }
 
 export interface CreateTaskInput {
@@ -250,9 +304,7 @@ export interface CreateTaskInput {
   environment?: SessionEnvironment;
 }
 
-export interface CreatedTask extends CreatedWorkspace {
-  session?: Session;
-}
+export type CreatedTask = CreatedWorkspace;
 
 export interface Core {
   deps: CoreDeps;
@@ -282,8 +334,12 @@ export interface Core {
    * `undefined` = a chamada segue (guarda desligada, workspace liberado,
    * ferramenta sem caminho, ou caminho dentro da raiz). Um objeto = é o corpo
    * `deny` que a rota devolve pro shim, e o contador da sessão já foi somado.
+   *
+   * `replyAs` escolhe o formato do `deny` quando quem pergunta NÃO é o agente
+   * da sessão (o `agy` filho de um Claude, formato divergente);
+   * ausente, vale o agente da sessão.
    */
-  checkScope(sessionId: string, payload: unknown): object | undefined;
+  checkScope(sessionId: string, payload: unknown, replyAs?: AgentId): object | undefined;
   /** Ambientes detectados nesta máquina (`GET /api/environments`), com cache de 60 s. */
   environments(): Promise<EnvironmentInfo[]>;
   createTask(input: CreateTaskInput): Promise<CreatedTask>;
@@ -340,8 +396,21 @@ export interface Core {
    */
   noteAgentSessionId(sessionId: string, agentSessionId: string): void;
   /**
+   * Antigravity — grava o `transcriptPath`/`artifactDirectoryPath` do hook na
+   * sessão (só memória) e emite `session.updated` quando mudou. No-op em
+   * sessão que não é de agente nem hospedeira.
+   */
+  noteTranscriptPaths(sessionId: string, transcriptPath?: string, artifactDirectoryPath?: string): void;
+  /**
+   * 0.22.0 — guarda (ou, com `null`, esquece) o comando
+   * que o `PreToolUse` de `run_command` do `agy` anunciou: é a fonte do
+   * comando do cartão de permissão, que chega logo depois sem hook.
+   */
+  noteAgyCommand(sessionId: string, command: AgyCommand | null): void;
+  /**
    * Dor verificada #3 — julga o `--resume` desta sessão e emite
-   * `session.updated` quando saiu veredito. Chamada em TODO `SessionStart`,
+   * `session.updated` quando saiu veredito. Chamada em TODO `SessionStart` (e
+   * no `PreInvocation` de sessão antigravity, que não manda `SessionStart`),
    * inclusive com `outcome` `undefined`: é a primeira chamada que fecha a
    * janela do julgamento. No-op quando não há veredito novo (sessão sem
    * resume, `SessionStart` repetido, sessão que não é de agente).
@@ -350,7 +419,9 @@ export interface Core {
   /**
    * Spec §5 — promove a sessão de SHELL a hospedeira do agente e emite UM
    * `session.updated`. Chamada a cada hook de shell (com `sessions.hostedAgents`
-   * ligada); no-op quando a sessão já está hospedada, some ou não existe.
+   * ligada); no-op quando a sessão já hospeda ESSE agente, some ou não existe.
+   * Com outro agente hospedado, troca a marca e zera id/caminhos da conversa
+   * anterior (a rota só chama isso no evento de início do novo).
    */
   noteHosted(sessionId: string, agent: AgentId): void;
   /**
@@ -373,6 +444,14 @@ export interface Core {
    * vem como `reason`.
    */
   sessionRecap(sessionId: string): Promise<RecapResult>;
+  /**
+   * A última fala do agente no transcript da sessão
+   * (`GET /api/sessions/:id/reply`). Só passou pelo `sanitizeDisplay` do
+   * `parseRecapLine`; a rota não limpa mais nada (quem imprime no terminal
+   * sanitiza). `undefined` = não deu pra ler. `{ shape: true }` é o `/reply`:
+   * a fala com quebra de linha e recuo; sem ele, o achatado.
+   */
+  lastAssistantText(session: Session, opts?: RecapReadOpts): Promise<string | undefined>;
   /**
    * Tira a sessão do estado `server-limited` (dor verificada #1). Chamado pelo
    * primeiro hook de turno normal (`Stop`, `UserPromptSubmit`) e pelo prazo de
@@ -424,6 +503,16 @@ const INITIAL_COMMAND_MAX_MS = 3000;
 
 /** Prazo de validade do último `POST /api/focus` pro gate do poller (R5). */
 export const FOCUS_FRESH_MS = 60_000;
+
+/** Intervalo do timer de limites do Antigravity. */
+export const AGY_LIMITS_POLL_MS = 300_000;
+
+/**
+ * Janela de coalescência do `session.updated` da guarda de escopo.
+ * O selo 🛡 é um contador pra olho humano: 250 ms é abaixo do
+ * que alguém percebe e acima do ritmo de um agente em laço.
+ */
+const SCOPE_BLOCK_EMIT_MS = 250;
 
 /**
  * R5 — o poller de git pode rodar agora? Duas condições, as duas necessárias:
@@ -510,6 +599,21 @@ export function createCore(opts: CoreOptions = {}): Core {
   // deixar rastro nenhum de onde procurar.
   if (profile.configError) log.child('profile').warn(profile.configError, { dir: profile.dir });
 
+  // O `hooks.json` do agy é global, e um `agy`
+  // aberto num shell do Bridge (hospedado) ou retomado não passa pelo
+  // `launch` do adaptador — então a chave `bridge` é garantida também aqui,
+  // uma vez por subida, quando o agy está instalado (caminho absoluto). Sem
+  // agy, nada é escrito no `~/.gemini` do dono. Falha vira aviso: um
+  // `~/.gemini` somente-leitura não pode impedir o core de subir.
+  try {
+    if (isAbsolute(resolveAntigravityBin())) {
+      const warning = ensureAntigravityBridgeHooks(shimPath);
+      if (warning) log.child('antigravity').warn(warning);
+    }
+  } catch (err) {
+    log.child('antigravity').warn('não foi possível garantir o hooks.json do agy', { error: (err as Error).message });
+  }
+
   // Pasta inexistente derrubaria o @fastify/static na subida; o core sem UI
   // ainda serve a API (é o caso do `dev:core`), então só avisa e segue.
   let uiDir: string | undefined;
@@ -590,7 +694,8 @@ export function createCore(opts: CoreOptions = {}): Core {
     enabled: () => profile.config.sessions.scheduleLaunches,
     activeAgents: () => sessions.liveAgentCount(),
     serverLimited: () => sessions.serverLimitedCount(),
-    launch: (ticket: LaunchTicket<CreateSessionInput>) => createSession(ticket.input),
+    // `'launcher'`: este é o dono da reserva do painel — ver `createSession`.
+    launch: (ticket: LaunchTicket<CreateSessionInput>) => createSession(ticket.input, 'launcher'),
     onChanged: (status) => bus.emit({ type: 'launcher.changed', status }),
   });
 
@@ -637,7 +742,66 @@ export function createCore(opts: CoreOptions = {}): Core {
     launcher.poke();
   }
 
+  /**
+   * 0.22.0 — o diálogo de permissão do `agy`, que não manda hook:
+   * o detector lê a tela (`agyPermission.ts`) e abre/fecha a pergunta
+   * `kind: 'permission'`. `agyPermissionOpen` guarda as sessões em que ESTE
+   * código abriu a espera, pra o fechamento só desfazer o que ele fez.
+   */
+  const agyPermissionOpen = new Set<string>();
+  /** O último comando anunciado por `PreToolUse` de `run_command`, por sessão. */
+  const agyCommands = new Map<string, AgyCommand>();
+  function noteAgyCommand(id: string, command: AgyCommand | null): void {
+    // `runs` conta os `run_command` anunciados desde o
+    // último esquecimento (`PostToolUse`, `Stop`, outra ferramenta).
+    if (command && sessions.get(id)) agyCommands.set(id, { ...command, runs: (agyCommands.get(id)?.runs ?? 0) + 1 });
+    else agyCommands.delete(id);
+  }
+  const agyPermission = createAgyPermissionWatcher({
+    isAgy: (id) => {
+      const s = sessions.get(id);
+      return s?.agent === 'antigravity' || s?.hosted?.agent === 'antigravity';
+    },
+    command: (id) => agyCommands.get(id),
+    now: () => Date.now(),
+    onOpen: (id, q) => {
+      const s = sessions.get(id);
+      // Pergunta pendente (de escolha ou outra permissão) não é sobrescrita:
+      // a anterior tem de ter sido limpa antes.
+      if (!s || s.question || s.state === 'exited') return;
+      agyPermissionOpen.add(id);
+      sessions.apply(id, { state: 'needs-input', detail: detailWaiting(language) });
+      sessions.setQuestion(id, q);
+      const detalhe = summarizeAntigravityTool('run_command', { CommandLine: q.items[0]!.text });
+      notifications.push(id, 'needs-input', t(language, 'core.notificacao.permissao', { detalhe }));
+    },
+    // Do próprio detector: ele já se fechou e pode estar abrindo o diálogo
+    // seguinte no mesmo pedaço — nada de `forget` aqui.
+    onClose: (id) => settleAgyPermission(id, false),
+  });
+
+  /**
+   * A espera de permissão que ESTE código abriu acabou (diálogo fora da tela,
+   * `PostToolUse`, entrada do dono): apaga a pergunta e, se a
+   * sessão ainda estiver em `needs-input` por causa dela, volta a `running`.
+   * O detector esquece o buffer: o diálogo que ficou nos bytes não reabre.
+   */
+  function settleAgyPermission(id: string, forget = true): void {
+    if (!agyPermissionOpen.delete(id)) return;
+    if (forget) agyPermission.forget(id);
+    const s = sessions.get(id);
+    if (!s || s.question?.kind === 'choice') return;
+    if (s.question) sessions.setQuestion(id, null);
+    if (sessions.get(id)?.state === 'needs-input') sessions.apply(id, { state: 'running', detail: detailThinking(language) });
+  }
+
   bus.on((event) => {
+    // Qualquer limpeza da pergunta de permissão (o `apply` saindo de
+    // `needs-input`, `noteUserInput`) encerra a espera.
+    if (event.type === 'session.question' && event.question === null) {
+      settleAgyPermission(event.id);
+      return;
+    }
     if (event.type === 'pty.data') {
       // Dor verificada #3 — o primeiro byte do PTY é a prova de que o processo
       // já está falando. Só a PRIMEIRA vez devolve sessão (e vira evento): daí
@@ -645,6 +809,22 @@ export function createCore(opts: CoreOptions = {}): Core {
       // automática do resumo até a TUI do agente estar aceitando texto.
       const started = sessions.noteOutput(event.sessionId);
       if (started) bus.emit({ type: 'session.updated', session: started });
+      // casa: regex por chunk; um OSC cortado entre dois chunks se perde, mas o
+      // spinner do Claude reenvia o título a cada quadro. Buffer por sessão se
+      // algum agente mandar o título uma vez só.
+      for (const m of event.data.matchAll(OSC_TITLE)) {
+        const titled = sessions.noteTitle(event.sessionId, m[1]!);
+        if (titled) bus.emit({ type: 'session.updated', session: titled });
+      }
+      // 0.22.0 — o Esc na pergunta do Claude não manda hook
+      // nenhum: a única prova é o "User declined to answer questions" na tela.
+      // Só sessão COM pergunta paga a limpeza do chunk.
+      // casa: por chunk, como o título acima; a frase cortada entre dois
+      // chunks escapa, e a pergunta fica até o próximo hook ou entrada do dono.
+      if (sessions.get(event.sessionId)?.question?.agent === 'claude' && claudeDeclinedIn(event.data)) {
+        sessions.setQuestion(event.sessionId, null);
+      }
+      agyPermission.feed(event.sessionId, event.data);
       const match = serverLimitScanner.push(event.sessionId, event.data);
       if (match) noteServerLimit(event.sessionId, match.phrase, match.pattern);
       return;
@@ -652,6 +832,9 @@ export function createCore(opts: CoreOptions = {}): Core {
     // Sessão que morreu ou sumiu: o slot vagou (a fila pode andar) e a janela
     // do detector não tem mais dono.
     if (event.type === 'session.exited') {
+      agyPermissionOpen.delete(event.id);
+      agyPermission.forget(event.id);
+      agyCommands.delete(event.id);
       clearServerLimit(event.id);
       // Fix round 1 — a sessão estrangulada pode ter MORRIDO em vez de sair do
       // estado (o `exited` já apagou o `serverLimit`, então o `clearServerLimit`
@@ -667,6 +850,9 @@ export function createCore(opts: CoreOptions = {}): Core {
       if (timer) clearTimeout(timer);
       serverLimitTimers.delete(event.id);
       serverLimitScanner.forget(event.id);
+      agyPermissionOpen.delete(event.id);
+      agyPermission.forget(event.id);
+      agyCommands.delete(event.id);
       launcher.poke();
     }
   });
@@ -678,6 +864,60 @@ export function createCore(opts: CoreOptions = {}): Core {
    * de cada linha da sidebar perguntam a mesma coisa em rajada.
    */
   const environments = new Environments(opts.environmentRunner);
+
+  /**
+   * O roteiro (o `bridge ask`). Escreve pelo MESMO caminho do
+   * `POST /api/sessions/:id/input` (`pty.write`) e escuta o bus pra saber
+   * quando o agente terminou cada passo — os timers são os de verdade, e os
+   * do roteiro não seguram o processo vivo (`unref`): quem decide quando o
+   * core morre é o `stop()`, não uma pausa de 60 s no meio de um roteiro.
+   */
+  const scriptRunner = new ScriptRunner({
+    // O roteiro digita por cima do diálogo da pergunta (com
+    // `waitFor: 'none'` nem espera): a tela deixa de ser a do diálogo, então
+    // a pergunta some antes da tecla, como na entrada do dono.
+    write: (sessionId, data) => {
+      sessions.setQuestion(sessionId, null);
+      pty.write(sessionId, data);
+    },
+    bus,
+    setTimeout: (fn, ms) => {
+      const timer = setTimeout(fn, ms);
+      timer.unref?.();
+      return timer;
+    },
+    clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+    stateOf: (sessionId) => sessions.get(sessionId)?.state,
+  });
+
+  // 0.22.0 — limites do Antigravity. O resultado entra pelo mesmo caminho da
+  // statusline do Claude: `noteAgyLimits` devolve a lista quando ela mudou e
+  // o estrangulador de 1/s não a segurou.
+  const agyBin = opts.agyBin ?? (process.env.VITEST ? () => 'agy.cmd' : () => resolveAntigravityBin());
+  const agyInstalled = (): boolean => isAbsolute(agyBin());
+  const agyLimits = createAgyLimitsReader({
+    run: () => (opts.agyUsageRun ?? runAgyUsage)(agyBin()),
+    now: () => Date.now(),
+    lang: () => language,
+    onLimits: (windows) => {
+      const limits = usage.noteAgyLimits(windows);
+      if (limits) bus.emit({ type: 'usage.changed', limits });
+    },
+  });
+  /**
+   * casa: polling por spawn a cada 5 min — o `agy` não grava a
+   * cota em disco; trocar por leitura de cache se ele passar a gravar. Só lê
+   * com sessão `agy` viva E cliente que recebe `usage.changed`; o throttle de
+   * 60 s do leitor segura o resto.
+   */
+  const agyLimitsTimer = setInterval(() => {
+    if (deps.wsClients.usageClients <= 0) return;
+    // `hosted`: o `agy` aberto num shell do Bridge também é sessão `agy` viva.
+    const agyAlive = sessions.list().some((s) => s.state !== 'exited' && (s.hosted?.agent ?? s.agent) === 'antigravity');
+    if (!agyAlive) return;
+    void agyLimits.read(false);
+  }, AGY_LIMITS_POLL_MS);
+  agyLimitsTimer.unref?.();
 
   const deps: CoreDeps = {
     profile,
@@ -695,11 +935,20 @@ export function createCore(opts: CoreOptions = {}): Core {
     boundPort: () => boundPort,
     wsClients: { count: 0, gitClients: 0, usageClients: 0 },
     usage,
+    agyLimits,
+    agyInstalled,
     // Otimista até o `start()` medir: fora do Windows a pergunta não se aplica
     // e a resposta certa é "sem problema a mostrar".
     instanceAclApplied: true,
     repoFilters: new Map<string, boolean>(),
     launcher,
+    scriptRunner,
+    noteUserInput: (sessionId, data) => {
+      // Só sessão que existe: um id qualquer vindo do socket não vira chamada
+      // ao `setQuestion`.
+      if (!sessions.get(sessionId)) return;
+      if (!inputKeepsQuestion(data)) sessions.setQuestion(sessionId, null);
+    },
     uiDir,
     onShutdown: opts.onShutdown ?? (() => process.exit(0)),
   };
@@ -758,7 +1007,19 @@ export function createCore(opts: CoreOptions = {}): Core {
    */
   const creatingPanes = new Set<string>();
 
-  async function createSession(input: CreateSessionInput): Promise<Session> {
+  /**
+   * `reservedBy`: quem já segura o painel E é o dono deste pedido — segue em
+   * vez de 409.
+   *
+   * - `'caller'`: o painel JÁ está em `creatingPanes` porque quem chama o
+   *   reservou antes (`openWorkspace`, no mesmo tique em que o workspace
+   *   nasceu); solta no `finally` do mesmo jeito.
+   * - `'launcher'`: é o lançamento que o PRÓPRIO escalonador despachou
+   *   (`launch: ticket => createSession(ticket.input, 'launcher')`). No
+   *   despacho o painel está no `inFlight` dele, então o `holdsPane` abaixo
+   *   barraria o dono da reserva — e a fila nunca mais subiria agente nenhum.
+   */
+  async function createSession(input: CreateSessionInput, reservedBy?: 'caller' | 'launcher'): Promise<Session> {
     const pane = db.panes.get(input.paneId);
     const tab = pane ? db.tabs.get(pane.tabId) : undefined;
     if (!pane || !tab) throw new PaneNotFoundError(input.paneId);
@@ -782,7 +1043,15 @@ export function createCore(opts: CoreOptions = {}): Core {
       existing.state !== 'exited' &&
       existing.hosted === undefined;
     if (existing && existing.state !== 'exited' && !replaceableShell) throw new PaneBusyError(input.paneId);
-    if (creatingPanes.has(input.paneId)) throw new PaneBusyError(input.paneId);
+    if (reservedBy !== 'caller' && creatingPanes.has(input.paneId)) throw new PaneBusyError(input.paneId);
+    // Painel com agente ENFILEIRADO (202) ou em voo no escalonador é do
+    // pendente: sem isto, a restauração da UI — ou um
+    // Enter no painel vazio, ou o `bridge resume` — punha um shell ali, e o
+    // agente morria de `pane-busy` minutos depois, dentro do `lastError`. Vale
+    // pra QUALQUER kind, inclusive com `replaceLiveShell`: o 409 é o que a
+    // restauração já engole (`isPaneAlreadyBusy`). Quem quer o painel de volta
+    // cancela o pendente (`DELETE /api/launcher/pending/:id`) ou fecha o painel.
+    if (reservedBy !== 'launcher' && launcher.holdsPane(input.paneId)) throw new PaneBusyError(input.paneId);
     creatingPanes.add(input.paneId);
     try {
       return await createSessionReserved(input, pane, tab, existing);
@@ -896,6 +1165,7 @@ export function createCore(opts: CoreOptions = {}): Core {
       // Dor verificada #3: o id PEDIDO fica na sessão pro primeiro
       // `SessionStart` poder contradizê-lo.
       resumeRequested: input.kind === 'agent' ? input.resume : undefined,
+      tag: input.tag,
     });
 
     // Daqui pra frente qualquer falha (mkdir, launch do adaptador, spawn do
@@ -1029,17 +1299,34 @@ export function createCore(opts: CoreOptions = {}): Core {
   function noteAgentSessionId(id: string, agentSessionId: string): void {
     const session = sessions.get(id);
     // A hospedeira (spec §5) também tem conversa, e o painel a guarda no
-    // `lastAgentSessionId` como o de qualquer agente.
+    // `lastAgentSessionId` como o de qualquer agente — desde que o hospedado
+    // seja o agente do painel (ver `setPaneAgentSession`).
     if (!session || (session.kind !== 'agent' && !session.hosted)) return;
     const changedSession = sessions.setAgentSessionId(id, agentSessionId);
-    const changedPane = layout.setPaneAgentSession(session.paneId, agentSessionId);
+    const changedPane = layout.setPaneAgentSession(
+      session.paneId,
+      agentSessionId,
+      session.kind === 'agent' ? undefined : session.hosted?.agent,
+    );
     if (changedSession || changedPane) bus.emit({ type: 'layout.changed' });
+  }
+
+  /**
+   * Os caminhos da conversa do Antigravity. `session.updated` (e não o
+   * `layout.changed` do id) porque só a sessão muda — o painel não guarda
+   * caminho nenhum.
+   */
+  function noteTranscriptPaths(id: string, transcriptPath?: string, artifactDirectoryPath?: string): void {
+    if (!sessions.setTranscriptPaths(id, transcriptPath, artifactDirectoryPath)) return;
+    const updated = sessions.get(id);
+    if (updated) bus.emit({ type: 'session.updated', session: updated });
   }
 
   /**
    * Dor verificada #3 — o `--resume` voltou vazio (ou não voltou vazio).
    *
-   * Chamada em TODO `SessionStart`, inclusive com `outcome` `undefined` (o
+   * Chamada em TODO `SessionStart` (e no `PreInvocation` do antigravity),
+   * inclusive com `outcome` `undefined` (o
    * payload que não trouxe nem id nem `source`): é a chegada do primeiro
    * `SessionStart` que fecha a janela do julgamento, não a existência de um
    * veredito. Sem isso o `SessionStart` seguinte — o de um `/clear` que o
@@ -1109,7 +1396,22 @@ export function createCore(opts: CoreOptions = {}): Core {
       cwd: session.cwd,
       agentSessionId: session.resumeRequested,
       lang: language,
+      agent: session.agent ?? session.hosted?.agent,
+      // O `transcriptPath` é o da conversa VIVA. Só serve aqui quando ela é a
+      // mesma que o resume pediu; num resume que voltou vazio ele aponta pra
+      // conversa nova, e o resumo sai pelo id pedido (fallback em `brain/`).
+      transcriptPath: session.agentSessionId === session.resumeRequested ? session.transcriptPath : undefined,
     });
+  }
+
+  /**
+   * A última fala do agente desta sessão — o `GET /api/sessions/:id/reply`
+   * (`bridge ask`). O agente
+   * efetivo inclui o hospedado: um `agy` aberto num shell lê o transcript do
+   * Antigravity.
+   */
+  function lastAssistantText(session: Session, opts: RecapReadOpts = {}): Promise<string | undefined> {
+    return lastAssistantTextOf(usage.home, { ...session, agent: session.agent ?? session.hosted?.agent }, opts);
   }
 
   /**
@@ -1252,12 +1554,81 @@ export function createCore(opts: CoreOptions = {}): Core {
   }
 
   async function createWorkspace(input: CreateWorkspaceInput): Promise<CreatedWorkspace> {
+    const created = await openWorkspace(input);
+    return input.agent ? launchFirstAgent(created, input.agent) : created;
+  }
+
+  /**
+   * Cria o workspace e, com `agent`, RESERVA o primeiro painel pro agente
+   * (achado do fechamento da 0.11.0, cenário 9 do e2e).
+   *
+   * O `layout.createWorkspace` emite `layout.changed` ao gravar, e toda UI
+   * aberta reage relendo o estado: o workspace novo aparece com um painel SEM
+   * sessão, e a restauração põe um shell ali. A UI que criou se
+   * protege com o registro de criação em voo do `restore.ts`; um pedido de
+   * fora (CLI, script, outra janela) não tem como avisar a UI de ninguém — e o
+   * agente morria de `pane-busy` segundos depois, quando o `available()`
+   * terminava (`201` sem `session`).
+   *
+   * A reserva entra no MESMO tique síncrono em que o workspace nasce: o
+   * `bus.emit` é síncrono, mas nenhum cliente age antes de o
+   * `layout.createWorkspace` devolver (WS e HTTP passam pelo laço de eventos),
+   * então qualquer `POST /api/sessions` no painel já encontra o
+   * `creatingPanes` marcado e leva o 409 que a restauração engole
+   * (`isPaneAlreadyBusy`). Reservar ANTES do insert não dá: o id do painel
+   * nasce dentro do `layout`, e enfiar a reserva lá sujaria um módulo que é
+   * puro de propósito.
+   *
+   * Quem recebe um painel reservado é DONO da reserva até o `launchFirstAgent`
+   * (ou o `releasePane`, se a criação morrer no meio) — senão o painel fica
+   * recusando shell até o core reiniciar.
+   */
+  async function openWorkspace(input: CreateWorkspaceInput): Promise<CreatedWorkspace> {
     // A detecção vem ANTES da criação: um `git` que trava não pode deixar meio
     // workspace no banco, e o layout continua puro (nenhum git dentro dele).
     const info = await git.detectRepo(input.cwd);
     const created = layout.createWorkspace({ cwd: input.cwd, name: input.name, environment: input.environment });
+    if (input.agent) creatingPanes.add(created.pane.id);
     if (!info) return created;
+    try {
+      return await attachGit(created, info);
+    } catch (err) {
+      releasePane(created.pane.id);
+      throw err;
+    }
+  }
 
+  function releasePane(paneId: string): void {
+    creatingPanes.delete(paneId);
+  }
+
+  /**
+   * Sobe o agente no painel que o `openWorkspace` reservou e solta a reserva,
+   * suba ou não. Agente que não sobe (claude fora do PATH, quota estourada)
+   * NÃO derruba a criação: o workspace (e o worktree, numa tarefa) já existe,
+   * e devolver erro deixaria o dono sem nada e com um `exists` na próxima
+   * tentativa. O painel volta livre e aceita um shell — é o `201` sem
+   * `session`, agora só quando o agente falhou de verdade.
+   */
+  async function launchFirstAgent(created: CreatedWorkspace, agent: AgentId): Promise<CreatedWorkspace> {
+    try {
+      const session = await createSession({ paneId: created.pane.id, kind: 'agent', agent }, 'caller');
+      // O agente da criação NÃO passa pela fila (é um clique deliberado, numa
+      // sessão só), mas conta pro RITMO: sem isto, a criação seguida de um
+      // `POST /api/sessions` sairia colada, que é justamente a rajada que o
+      // jitter existe pra desmanchar.
+      launcher.noteLaunched();
+      return { ...created, session };
+    } catch (err) {
+      log.child('core').warn('workspace criado, mas o agente não subiu', { workspaceId: created.workspace.id, err });
+      return created;
+    } finally {
+      releasePane(created.pane.id);
+    }
+  }
+
+  /** Grava no workspace recém-criado o repo/branch/worktree que a detecção achou. */
+  async function attachGit(created: CreatedWorkspace, info: git.RepoInfo): Promise<CreatedWorkspace> {
     // R7 — repo SEM commit nenhum não entra na tabela `repos`: ele não serve
     // de origem de tarefa (`worktree add` não tem de onde partir) e a lista do
     // diálogo é justamente "de onde dá pra abrir tarefa". É o que fazia
@@ -1323,7 +1694,91 @@ export function createCore(opts: CoreOptions = {}): Core {
    * quente, e ele não pode chamar `realpath` pra uma sessão que nem tem
    * guarda.
    */
-  function checkScope(sessionId: string, payload: unknown): object | undefined {
+  /**
+   * A raiz permitida, memoizada por workspace.
+   *
+   * O `realpath` da raiz é síncrono, roda no event loop e sobe até 64 níveis
+   * quando a pasta não existe; pagar isso a cada `PreToolUse` de cada agente
+   * era o grosso do custo da guarda. A raiz só muda quando o WORKSPACE muda,
+   * então ela fica aqui até a próxima gravação do layout. O caminho do AGENTE
+   * continua resolvido a cada chamada (`checkScopeOf`): é esse `realpath` que
+   * fecha o desvio por symlink, e memoizá-lo reabriria o buraco.
+   *
+   * Duas cercas contra raiz velha. A `key` carrega tudo que o `scopeRootOf` lê
+   * do workspace (ambiente, worktree, repo, cwd): uma gravação que não passou
+   * pelo layout (o banco escrito direto) ainda assim não reaproveita a raiz
+   * antiga. E o `layout.changed` — que o layout emite em TODA gravação de
+   * workspace: criar, git/worktree, ambiente, `crossAccess`, remover — limpa
+   * tudo, o que também cobre a raiz que trocou de alvo no disco por uma ação
+   * do Bridge. O worktree apagado POR FORA chega pelo `workspace.git` com
+   * `missing` do poller, e aí a raiz é reavaliada (e, sumida, desliga a guarda
+   * como antes).
+   *
+   * Raiz que não resolveu não é guardada: "sem raiz" é o caso degenerado, e
+   * reavaliar a cada chamada deixa a guarda voltar sozinha quando a pasta
+   * volta.
+   *
+   * casa: limpa o mapa inteiro a cada `layout.changed` (que também dispara em
+   * mexida de painel); custa um `realpath` por workspace no `PreToolUse`
+   * seguinte. Invalidar por workspace se o layout passar a dizer QUAL mudou.
+   */
+  const scopeRoots = new Map<string, { key: string; root: ScopeRoot }>();
+  bus.on((event) => {
+    if (event.type === 'layout.changed') scopeRoots.clear();
+    else if (event.type === 'workspace.git' && event.git.error === 'missing') scopeRoots.delete(event.workspaceId);
+  });
+
+  function scopeRootCached(workspace: Workspace): ScopeRoot | undefined {
+    const repoPath = workspace.repoId ? db.repos.get(workspace.repoId)?.path : undefined;
+    const key = JSON.stringify([workspace.environment?.kind, workspace.worktree?.path, repoPath, workspace.cwd]);
+    const hit = scopeRoots.get(workspace.id);
+    if (hit?.key === key) return hit.root;
+    const root = scopeRootOf(workspace, repoPath);
+    if (root) scopeRoots.set(workspace.id, { key, root });
+    else scopeRoots.delete(workspace.id);
+    return root;
+  }
+
+  /**
+   * O `session.updated` da recusa, coalescido por
+   * sessão. Um agente em laço num caminho de fora recusa dezenas de vezes por
+   * segundo, e cada recusa virava um evento no `/ws` só pra subir o número do
+   * selo 🛡.
+   *
+   * Borda de subida + borda de descida: a PRIMEIRA recusa sai na hora (o selo
+   * acende sem atraso, e quem recusa uma vez só não espera janela nenhuma); as
+   * seguintes dentro de `SCOPE_BLOCK_EMIT_MS` só marcam `dirty`, e o fim da
+   * janela emite UMA vez a sessão como ela está ENTÃO — o último estado sempre
+   * sai. Sessão removida ou core parando derrubam o timer (ver o `bus.on` de
+   * baixo e o `stop()`).
+   */
+  const scopeEmitWindows = new Map<string, { timer: ReturnType<typeof setTimeout>; dirty: boolean }>();
+
+  function emitScopeBlock(session: Session): void {
+    const open = scopeEmitWindows.get(session.id);
+    if (open) {
+      open.dirty = true;
+      return;
+    }
+    bus.emit({ type: 'session.updated', session });
+    const timer = setTimeout(() => {
+      const pending = scopeEmitWindows.get(session.id);
+      scopeEmitWindows.delete(session.id);
+      const latest = sessions.get(session.id);
+      if (pending?.dirty && latest) bus.emit({ type: 'session.updated', session: latest });
+    }, SCOPE_BLOCK_EMIT_MS);
+    timer.unref?.();
+    scopeEmitWindows.set(session.id, { timer, dirty: false });
+  }
+
+  bus.on((event) => {
+    if (event.type !== 'session.removed') return;
+    const pending = scopeEmitWindows.get(event.id);
+    if (pending) clearTimeout(pending.timer);
+    scopeEmitWindows.delete(event.id);
+  });
+
+  function checkScope(sessionId: string, payload: unknown, replyAs?: AgentId): object | undefined {
     if (!profile.config.sessions.scopeGuard) return undefined;
     const session = sessions.get(sessionId);
     // Vale pra hospedeira também (spec §5): o Claude aberto dentro do shell
@@ -1331,13 +1786,16 @@ export function createCore(opts: CoreOptions = {}): Core {
     if (!session || (session.kind !== 'agent' && !session.hosted)) return undefined;
     const workspace = db.workspaces.get(session.workspaceId);
     if (!workspace || workspace.crossAccess) return undefined;
-    const root = scopeRootOf(workspace, workspace.repoId ? db.repos.get(workspace.repoId)?.path : undefined);
+    const root = scopeRootCached(workspace);
     // Sem raiz não há veredito: raiz que sumiu do disco e workspace de WSL (o
     // agente declara caminho POSIX, a raiz aqui é do Windows — `SECURITY.md`
     // risco 18) saem por aqui, sem `deny` e sem contador.
     if (!root) return undefined;
     const p = asRecord(payload);
-    const toolName = asString(p.tool_name);
+    // Antigravity manda a ferramenta em `toolCall { name, args }`; o
+    // Claude Code, em `tool_name`/`tool_input`.
+    const toolCall = asRecord(p.toolCall);
+    const toolName = asString(p.tool_name) ?? asString(toolCall.name);
     if (!toolName) return undefined;
     /**
      * Contra QUE diretório o caminho relativo do agente resolve.
@@ -1358,21 +1816,29 @@ export function createCore(opts: CoreOptions = {}): Core {
      */
     const payloadCwd = asString(p.cwd);
     const cwd = payloadCwd && isAbsolute(payloadCwd) ? payloadCwd : session.cwd;
-    const violation = checkScopeOf({ toolName, toolInput: p.tool_input, cwd, root });
+    const violation = checkScopeOf({ toolName, toolInput: p.tool_input ?? toolCall.args, cwd, root });
     if (!violation) return undefined;
     const updated = sessions.noteScopeBlock(sessionId, violationPath(violation));
-    if (updated) bus.emit({ type: 'session.updated', session: updated });
+    if (updated) emitScopeBlock(updated);
     log.child('core').warn('guarda de escopo barrou um caminho', {
       sessionId,
       tool: toolName,
       path: violationPath(violation),
       root: root.path,
     });
-    return scopeDenyReply(violation, root, language);
+    return scopeDenyReply(violation, root, language, replyAs ?? session.hosted?.agent ?? session.agent);
   }
 
-  /** Repo da tarefa: por id (já conhecido) ou detectado a partir de uma pasta. */
-  async function resolveRepo(input: CreateTaskInput): Promise<Repo> {
+  /**
+   * Repo da tarefa: por id (já conhecido) ou detectado a partir de uma pasta.
+   *
+   * Devolve junto a detecção, mas SÓ quando ela descreve o worktree PRINCIPAL
+   * (`repo.path`): é o que o `createTask` lê pra achar o base sem detectar de
+   * novo. `repoPath` dentro de um worktree secundário detecta
+   * o branch DELE, não o do principal — aí volta `undefined` e o chamador
+   * detecta `repo.path` como sempre fez.
+   */
+  async function resolveRepo(input: CreateTaskInput): Promise<{ repo: Repo; info?: git.RepoInfo }> {
     if (input.repoId) {
       const repo = db.repos.list().find((r) => r.id === input.repoId);
       if (!repo) {
@@ -1393,7 +1859,7 @@ export function createCore(opts: CoreOptions = {}): Core {
       if (!info.hasCommits) {
         throw new GitError('no-commits', { key: 'core.erro.git.semCommits' }, repo.path);
       }
-      return repo;
+      return { repo, info };
     }
     if (!input.repoPath) throw new GitError('not-a-repo', { key: 'core.erro.git.informeRepo' });
     const info = await git.detectRepo(input.repoPath);
@@ -1405,7 +1871,9 @@ export function createCore(opts: CoreOptions = {}): Core {
     if (!info.hasCommits) {
       throw new GitError('no-commits', { key: 'core.erro.git.semCommits' }, info.mainPath);
     }
-    return upsertRepo(info.mainPath);
+    // Subpasta do principal dá o mesmo branch e o mesmo `hasCommits` que a raiz
+    // dele; worktree secundário, não.
+    return { repo: upsertRepo(info.mainPath), info: info.isWorktree ? undefined : info };
   }
 
   /**
@@ -1430,7 +1898,7 @@ export function createCore(opts: CoreOptions = {}): Core {
   }
 
   async function createTask(input: CreateTaskInput): Promise<CreatedTask> {
-    const repo = await resolveRepo(input);
+    const { repo, info: repoInfo } = await resolveRepo(input);
     // Normaliza aqui além do `createWorktree`: o NOME do workspace na sidebar
     // tem que ser o mesmo do branch e da pasta.
     let name: string;
@@ -1442,7 +1910,9 @@ export function createCore(opts: CoreOptions = {}): Core {
 
     let base = input.base;
     if (!base) {
-      const info = await git.detectRepo(repo.path);
+      // Reusa a detecção do `resolveRepo` quando ela é do principal; as recusas
+      // abaixo só disparam de fato no caminho que detecta aqui.
+      const info = repoInfo ?? (await git.detectRepo(repo.path));
       if (!info) {
         throw new GitError('not-a-repo', { key: 'core.erro.git.repoSumiu', params: { caminho: repo.path } });
       }
@@ -1461,16 +1931,24 @@ export function createCore(opts: CoreOptions = {}): Core {
     const worktree = await git.createWorktree(repo.path, name, base);
 
     let created: CreatedWorkspace;
+    // A reserva do painel (com `agent`) é desta tarefa até o `launchFirstAgent`;
+    // se algo abaixo do `openWorkspace` lançar, ela cai junto no `catch`.
+    let reservedPaneId: string | undefined;
     try {
-      created = await createWorkspace({
+      // Com `agent`, o painel sai daqui RESERVADO (ver `openWorkspace`): o
+      // `refreshGit` e o `available()` abaixo levam segundos, e era nessa
+      // janela que a restauração de uma UI aberta punha um shell no painel.
+      created = await openWorkspace({
         cwd: worktree.path,
         name,
         // Explícito vence; senão herda do repositório (ver `inheritedEnvironment`).
         environment: input.environment ?? inheritedEnvironment(repo.id, repo.path),
+        agent: input.agent,
       });
+      if (input.agent) reservedPaneId = created.pane.id;
 
       // O base de uma tarefa NÃO é dedução: quem acabou de criar o worktree
-      // sabe de qual branch ele saiu. `createWorkspace` chega aqui com o
+      // sabe de qual branch ele saiu. `openWorkspace` chega aqui com o
       // palpite do `worktreeOf` (upstream, ou o branch corrente do principal
       // com `baseGuessed`) — sempre sobrescrito, e sem a marca de deduzido.
       if (created.workspace.worktree) {
@@ -1487,6 +1965,7 @@ export function createCore(opts: CoreOptions = {}): Core {
       // próxima tentativa com o mesmo nome bate em `exists`, culpando o
       // usuário por um erro do Bridge. O `--force` é seguro aqui: o worktree
       // nasceu neste mesmo fluxo e não tem trabalho dentro.
+      if (reservedPaneId) releasePane(reservedPaneId);
       await git.removeWorktreeForce(repo.path, worktree.path, worktree.branch).catch((cleanupErr: unknown) => {
         log.child('git').warn('não consegui desfazer o worktree da tarefa que falhou', {
           worktree: worktree.path,
@@ -1500,23 +1979,7 @@ export function createCore(opts: CoreOptions = {}): Core {
     // O status nasce junto: a sidebar mostra `+0 ~0` sem esperar o poller.
     await refreshGit(created.workspace.id).catch(() => undefined);
 
-    if (!input.agent) return created;
-    try {
-      const session = await createSession({ paneId: created.pane.id, kind: 'agent', agent: input.agent });
-      // O agente da tarefa nova NÃO passa pela fila (é um clique deliberado,
-      // numa sessão só), mas conta pro RITMO: sem isto, um `POST /api/tasks`
-      // seguido de um `POST /api/sessions` sairia colado, que é justamente a
-      // rajada que o jitter existe pra desmanchar.
-      launcher.noteLaunched();
-      return { ...created, session };
-    } catch (err) {
-      // O worktree JÁ existe. Derrubar a tarefa inteira porque o agente não
-      // subiu (claude fora do PATH, quota estourada) deixaria o usuário sem
-      // nada e com um `exists` na próxima tentativa — o painel vazio aceita um
-      // shell e ele tenta de novo pelo menu.
-      log.child('core').warn('tarefa criada, mas o agente não subiu', { workspaceId: created.workspace.id, err });
-      return created;
-    }
+    return input.agent ? launchFirstAgent(created, input.agent) : created;
   }
 
   /** Workspace que EXISTE e é worktree — as duas checagens de merge/remoção. */
@@ -1825,6 +2288,9 @@ export function createCore(opts: CoreOptions = {}): Core {
     // Fix round 5: sem `await` — a medição é diagnóstico e não pode segurar a
     // subida do core. O `layout.changed` de cada flip faz a UI reler.
     void refreshAllRepoFilters().catch(() => undefined);
+    // 0.22.0 — a primeira foto dos limites do Antigravity, sem `await` (o
+    // `/usage` leva ~1 s e pode chegar a 25 s). Sem `agy`, nada roda.
+    if (agyInstalled()) void agyLimits.read(true);
     return { port: boundPort, token };
   }
 
@@ -1844,14 +2310,20 @@ export function createCore(opts: CoreOptions = {}): Core {
     }
     poller?.stop();
     launcher.stop();
+    // Os roteiros em curso morrem com o core: sem isto, uma pausa agendada
+    // acordaria depois do `app.close()` e escreveria num PTY já encerrado.
+    scriptRunner.dispose();
     for (const timer of serverLimitTimers.values()) clearTimeout(timer);
     serverLimitTimers.clear();
+    for (const pending of scopeEmitWindows.values()) clearTimeout(pending.timer);
+    scopeEmitWindows.clear();
     // A varredura desiste na fronteira do próximo arquivo (`usage.stop()`) e
     // só então esperamos por ela: o que já foi lido está gravado, e o `await`
     // garante que nenhum `setFileState` chegue depois do `db.close()` abaixo.
     // Sem o `usage.stop()`, este `await` seguraria o encerramento pelo tempo
     // de varrer o histórico inteiro na primeira subida.
     usage.stop();
+    clearInterval(agyLimitsTimer);
     usagePoller?.stop();
     await usagePoller?.initialScan.catch(() => undefined);
     await Promise.all(sessions.list().map((s) => disposeSession(s.id, { removePane: false })));
@@ -1892,11 +2364,14 @@ export function createCore(opts: CoreOptions = {}): Core {
     language: () => language,
     updateConfig,
     noteAgentSessionId,
+    noteTranscriptPaths,
+    noteAgyCommand,
     noteAgentEndedByUser,
     noteResumeOutcome,
     noteHosted,
     noteHostedEnd,
     sessionRecap,
+    lastAssistantText,
     clearServerLimit,
     isPaneCreating: (paneId: string) => creatingPanes.has(paneId),
   };

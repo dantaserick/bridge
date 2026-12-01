@@ -1,6 +1,6 @@
 import type { BridgeConfig } from '@bridge/shared';
 import { describe, expect, it } from 'vitest';
-import { emptyUiState, reduce } from '../src/state.js';
+import { emptyUiState, reduce, replaysOverSnapshot } from '../src/state.js';
 import type { HelloState, Notification, Session, UiState } from '../src/state.js';
 
 function makeSession(overrides: Partial<Session> = {}): Session {
@@ -83,6 +83,13 @@ describe('reduce — hello', () => {
     const hello: HelloState = { layout: emptyLayout(), sessions: [], unread: [] };
     const next = reduce(s, { type: 'hello', state: hello });
     expect(next.focusedSessionId).toBeUndefined();
+  });
+
+  it('copia a versão do core do hello (e fica undefined em core que não manda)', () => {
+    const sem: HelloState = { layout: emptyLayout(), sessions: [], unread: [] };
+    expect(reduce(initialState(), { type: 'hello', state: sem }).version).toBeUndefined();
+    const com: HelloState = { ...sem, version: '0.19.1' };
+    expect(reduce(initialState(), { type: 'hello', state: com }).version).toBe('0.19.1');
   });
 });
 
@@ -268,12 +275,87 @@ describe('reduce — session.created / exited / removed', () => {
   });
 });
 
+/**
+ * Flake do cenário "fila" do e2e (investigação de 03/10/2026): o core montou o
+ * snapshot do `GET /api/state` ANTES do `session.created` do shell, mas a
+ * resposta chegou à UI DEPOIS do evento pelo WS — e o `hello` apagava o shell
+ * de vez. O `snapshot` reaplica, em ordem, os eventos de sessão do intervalo.
+ */
+describe('reduce — snapshot do GET /api/state com eventos do intervalo', () => {
+  const agent = makeSession({ id: 'sess-agent', paneId: 'pane-1' });
+  const shell = makeSession({ id: 'sess-shell', paneId: 'pane-3', kind: 'shell', agent: undefined });
+
+  it('session.created já aplicado sobrevive a um snapshot montado antes dele', () => {
+    const created = { type: 'session.created', session: shell } as const;
+    let s = reduce(initialState(), { type: 'hello', state: { layout: emptyLayout(), sessions: [agent], unread: [] } });
+    s = reduce(s, { type: 'event', event: created });
+    // O snapshot é a fonte da verdade do resto (layout com o painel novo)…
+    const layout = emptyLayout();
+    s = reduce(s, { type: 'snapshot', state: { layout, sessions: [agent], unread: [] }, during: [created] });
+    expect(s.layout).toBe(layout);
+    // …mas não apaga a sessão que nasceu depois de ele ser montado.
+    expect(Object.keys(s.sessions).sort()).toEqual(['sess-agent', 'sess-shell']);
+  });
+
+  it('session.removed que chegou durante o fetch vence o snapshot que ainda tinha a sessão', () => {
+    const s = reduce(initialState(), {
+      type: 'snapshot',
+      state: { layout: emptyLayout(), sessions: [agent, shell], unread: [] },
+      during: [{ type: 'session.removed', id: 'sess-shell' }],
+    });
+    expect(Object.keys(s.sessions)).toEqual(['sess-agent']);
+  });
+
+  it('evento de uma sessão que o snapshot já traz não duplica nada', () => {
+    const s = reduce(initialState(), {
+      type: 'snapshot',
+      state: { layout: emptyLayout(), sessions: [agent, shell], unread: [] },
+      during: [
+        { type: 'session.created', session: shell },
+        { type: 'session.state', id: 'sess-shell', state: 'running', stateSince: 2000 },
+      ],
+    });
+    expect(Object.keys(s.sessions).sort()).toEqual(['sess-agent', 'sess-shell']);
+    // Estado e `stateSince` DIFERENTES do snapshot: prova que o evento foi reaplicado.
+    expect(s.sessions['sess-shell']).toMatchObject({ ...shell, state: 'running', stateSince: 2000 });
+  });
+
+  it('o App guarda pro replay só os eventos de sessão', () => {
+    expect(replaysOverSnapshot({ type: 'session.removed', id: 'x' })).toBe(true);
+    expect(replaysOverSnapshot({ type: 'layout.changed' })).toBe(false);
+  });
+});
+
 describe('reduce — session.quota', () => {
   it('seta quota da sessão', () => {
     let s = reduce(initialState(), { type: 'hello', state: { layout: emptyLayout(), sessions: [makeSession({ id: 'sess-1' })], unread: [] } });
     const quota = { model: 'claude-opus', contextTokens: 1000, rateLimits: [], line: '5h: 40%', at: 3000 };
     s = reduce(s, { type: 'event', event: { type: 'session.quota', id: 'sess-1', quota } });
     expect(s.sessions['sess-1']?.quota).toEqual(quota);
+  });
+});
+
+describe('reduce — session.question', () => {
+  const question = {
+    id: 'q1',
+    agent: 'claude' as const,
+    items: [{ text: 'Qual?', multi: false, options: [{ label: 'A' }, { label: 'B' }] }],
+    at: 5000,
+    kind: 'choice' as const,
+  };
+
+  it('grava a pergunta na sessão e null apaga o campo', () => {
+    let s = reduce(initialState(), { type: 'hello', state: { layout: emptyLayout(), sessions: [makeSession({ id: 'sess-1' })], unread: [] } });
+    s = reduce(s, { type: 'event', event: { type: 'session.question', id: 'sess-1', question } });
+    expect(s.sessions['sess-1']?.question).toEqual(question);
+    s = reduce(s, { type: 'event', event: { type: 'session.question', id: 'sess-1', question: null } });
+    expect('question' in (s.sessions['sess-1'] ?? {})).toBe(false);
+  });
+
+  it('sessão desconhecida é ignorada e o evento entra no replay sobre o snapshot', () => {
+    const s = initialState();
+    expect(reduce(s, { type: 'event', event: { type: 'session.question', id: 'x', question } })).toBe(s);
+    expect(replaysOverSnapshot({ type: 'session.question', id: 'x', question: null })).toBe(true);
   });
 });
 
@@ -509,6 +591,8 @@ describe('estado de uso', () => {
         limits: [],
         pricingWarnings: [],
         pricingAsOf: '2026-08-01',
+        agent: 'claude',
+        agentHome: 'D:\fixture\claude',
         claudeHome: 'D:\fixture\claude',
         scannedFiles: 3,
         scanning: null,

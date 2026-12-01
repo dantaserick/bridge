@@ -322,6 +322,10 @@ export function registerWs(app: FastifyInstance, core: Core): void {
           return;
         }
         if (msg.type === 'input' && typeof msg.sessionId === 'string' && typeof msg.data === 'string') {
+          // O dono digitou: apaga a pergunta pendente. Resposta
+          // automática do xterm (foco, CPR, DA…) não é o dono (fixE); a regra
+          // mora no `noteUserInput`.
+          core.deps.noteUserInput(msg.sessionId, msg.data);
           core.deps.pty.write(msg.sessionId, msg.data);
         } else if (msg.type === 'resize' && typeof msg.sessionId === 'string') {
           // BR-15: a MESMA faixa do schema HTTP. Este caminho validava só

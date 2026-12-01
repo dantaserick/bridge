@@ -204,6 +204,20 @@ describe('bridge usage', () => {
     expect(out).toContain('(nenhum)');
   });
 
+  // Janela do Antigravity no core não entra no
+  // `bridge usage` (Claude): sem agente na saída, "5h 20%" seria lido como do Claude.
+  it('as janelas `agy:` do core não aparecem nos limites do `bridge usage`', async () => {
+    core.deps.usage.noteAgyLimits([
+      { window: 'agy:gemini-5h', label: '5h', usedPct: 20, seenAt: Date.now(), agent: 'antigravity', group: 'Gemini Models' },
+    ]);
+    const json = await runCli(['usage', '--json'], baseEnv);
+    expect(json.status).toBe(0);
+    expect((JSON.parse(json.stdout) as UsageReport).limits).toEqual([]);
+    const texto = await runCli(['usage'], baseEnv);
+    expect(texto.stdout).toContain('(nenhum)');
+    expect(texto.stdout).not.toContain('20%');
+  });
+
   it('--range aceita os nomes em pt-BR', async () => {
     for (const [flag, esperado] of [
       ['dia', 'day'],
@@ -391,6 +405,8 @@ describe('renderUsage', () => {
     limits: [],
     pricingWarnings: [],
     pricingAsOf: '2026-09-06',
+    agent: 'claude',
+    agentHome: 'D:\\fixture\\claude',
     claudeHome: 'D:\\fixture\\claude',
     scannedFiles: 0,
     scanning: null,

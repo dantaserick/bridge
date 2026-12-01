@@ -5,18 +5,21 @@
  * num `tmpDir()`, com a MESMA forma de linha que o Claude Code grava (`type`,
  * `message.content` string ou array, `isSidechain`, `isMeta`).
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { EventBus } from '../src/events.js';
 import { Sessions } from '../src/sessions.js';
 import { tmpDir } from './tmp.js';
 import {
+  LAST_ASSISTANT_TAIL_BYTES,
   RECAP_ASSISTANT_COUNT,
   RECAP_ITEM_MAX,
   RECAP_MAX_CHARS,
   buildRecap,
+  findAntigravityTranscript,
   findTranscript,
+  lastAssistantTextOf,
   parseRecapLine,
   projectDirName,
   readRecap,
@@ -136,6 +139,43 @@ describe('parseRecapLine — o que entra no resumo', () => {
     expect(parseRecapLine(userLine('<command-name>/clear</command-name>'))).toBeUndefined();
   });
 
+  // Backlog 0.11.0 — o filtro de envelope julgava o texto CONCATENADO: um
+  // lembrete na frente engolia o pedido real, e um lembrete atrás vazava pro
+  // resumo. O julgamento é por bloco.
+  it('envelope num bloco não derruba o pedido real do bloco vizinho', () => {
+    const line = JSON.stringify({
+      type: 'user',
+      message: {
+        content: [
+          { type: 'text', text: '<system-reminder>contexto injetado</system-reminder>' },
+          { type: 'text', text: 'conserta o poller' },
+        ],
+      },
+    });
+    expect(parseRecapLine(line)).toEqual({ role: 'user', text: 'conserta o poller' });
+  });
+
+  it('envelope DEPOIS do pedido não vaza pro resumo', () => {
+    const line = JSON.stringify({
+      type: 'user',
+      message: {
+        content: [
+          { type: 'text', text: 'conserta o poller' },
+          { type: 'text', text: '<system-reminder>segredo do harness</system-reminder>' },
+        ],
+      },
+    });
+    expect(parseRecapLine(line)).toEqual({ role: 'user', text: 'conserta o poller' });
+  });
+
+  it('turno de user só com envelopes em blocos fica de fora', () => {
+    const line = JSON.stringify({
+      type: 'user',
+      message: { content: [{ type: 'text', text: '<system-reminder>a</system-reminder>' }, { type: 'text', text: '  <command-name>/x' }] },
+    });
+    expect(parseRecapLine(line)).toBeUndefined();
+  });
+
   it('metadado, JSON quebrado e linha vazia ficam de fora', () => {
     expect(parseRecapLine(JSON.stringify({ type: 'cost-state', totalCostUSD: 1 }))).toBeUndefined();
     expect(parseRecapLine('{isso nao e json')).toBeUndefined();
@@ -247,6 +287,34 @@ describe('findTranscript / readRecap — do disco ao texto', () => {
     expect(await findTranscript(home, cwdPedido, REQUESTED)).toBeDefined();
   });
 
+  // Backlog 0.11.0 — o fallback devolvia o primeiro hit na ordem do `readdir`.
+  // Com o mesmo id em duas pastas, o resultado tem de ser o MAIS RECENTE,
+  // independente de qual pasta o sistema de arquivos lista primeiro.
+  it('fallback com o id em duas pastas devolve o transcript mais recente', async () => {
+    const home = tmpDir('bridge-recap-');
+    const cwdPedido = tmpDir('bridge-recap-outro-');
+    const root = join(home, 'projects');
+    const velho = join(root, 'a-primeiro-na-lista', `${REQUESTED}.jsonl`);
+    const novo = join(root, 'z-ultimo-na-lista', `${REQUESTED}.jsonl`);
+    for (const [path, when] of [
+      [velho, new Date('2026-01-01T00:00:00Z')],
+      [novo, new Date('2026-06-01T00:00:00Z')],
+    ] as const) {
+      mkdirSync(join(path, '..'), { recursive: true });
+      writeFileSync(path, userLine('x'), 'utf8');
+      utimesSync(path, when, when);
+    }
+    expect(await findTranscript(home, cwdPedido, REQUESTED)).toBe(novo);
+  });
+
+  it('readRecap não expõe o caminho de disco no resultado', async () => {
+    const home = tmpDir('bridge-recap-');
+    const cwd = tmpDir('bridge-recap-cwd-');
+    writeTranscript(home, cwd, REQUESTED, [userLine('oi'), assistantLine('olá')]);
+    const result = await readRecap({ home, cwd, agentSessionId: REQUESTED, lang: 'pt-BR' });
+    expect(Object.keys(result)).toEqual(['text']);
+  });
+
   it('sem id pedido → no-resume', async () => {
     const home = tmpDir('bridge-recap-');
     expect(await readRecap({ home, cwd: home, agentSessionId: undefined, lang: 'pt-BR' })).toEqual({ reason: 'no-resume' });
@@ -347,5 +415,348 @@ describe('Sessions — as duas marcas da dor #3', () => {
     expect(sessions.get(id)).toBeUndefined();
     expect(sessions.noteOutput(id)).toBeUndefined();
     expect(sessions.judgeResume(id, 'fresh')).toBeUndefined();
+  });
+});
+
+/**
+ * A ÚLTIMA fala do agente no transcript (o `/reply` do `bridge ask`). O texto
+ * vem inteiro, não cortado no teto do resumo: o fim de uma resposta longa é
+ * justamente o que o corte pela cabeça comeria.
+ */
+describe('lastAssistantTextOf — a última fala do agente', () => {
+  it('devolve a última mensagem do agente, inteira', async () => {
+    const home = tmpDir('bridge-recap-');
+    const cwd = tmpDir('bridge-recap-cwd-');
+    const longa = `${'feito o item. '.repeat(80)}PLANO CONCLUÍDO`;
+    expect(longa.length).toBeGreaterThan(RECAP_ITEM_MAX);
+    writeTranscript(home, cwd, REQUESTED, [
+      userLine('segue o plano'),
+      assistantLine('primeira resposta'),
+      userLine('continue'),
+      assistantLine(longa),
+      JSON.stringify({ type: 'cost-state', totalCostUSD: 1 }),
+    ]);
+    const text = await lastAssistantTextOf(home, { cwd, agentSessionId: REQUESTED });
+    expect(text).toBe(longa);
+  });
+
+  it('sem agentSessionId usa o resumeRequested', async () => {
+    const home = tmpDir('bridge-recap-');
+    const cwd = tmpDir('bridge-recap-cwd-');
+    writeTranscript(home, cwd, REQUESTED, [assistantLine('retomada')]);
+    expect(await lastAssistantTextOf(home, { cwd, resumeRequested: REQUESTED })).toBe('retomada');
+  });
+
+  it('sem id ou sem transcript → undefined', async () => {
+    const home = tmpDir('bridge-recap-');
+    expect(await lastAssistantTextOf(home, { cwd: home })).toBeUndefined();
+    expect(await lastAssistantTextOf(home, { cwd: home, agentSessionId: OTHER })).toBeUndefined();
+  });
+});
+
+/**
+ * O `transcript.jsonl` do agy tem OUTRO
+ * formato: um passo por linha (`step_index`, `source`, `type`, `status`,
+ * `created_at`, `content`). As linhas abaixo copiam a forma medida nos
+ * transcripts reais do IDE (19/10), com texto inventado. O que se prova: o
+ * pedido do dono sai de dentro do `<USER_REQUEST>`, a fala do modelo sai SÓ do
+ * `content` (o `thinking` é monólogo e nunca vaza), e o resto é ignorado.
+ */
+const AGY_ID = 'cccccccc-1111-2222-3333-444444444444';
+
+function agyLine(type: string, fields: Record<string, unknown> = {}, step = 0): string {
+  return JSON.stringify({
+    step_index: step,
+    source: type === 'USER_INPUT' ? 'USER_EXPLICIT' : 'MODEL',
+    type,
+    status: 'DONE',
+    created_at: '2026-10-19T12:00:00Z',
+    ...fields,
+  });
+}
+
+function agyUser(text: string): string {
+  return agyLine('USER_INPUT', {
+    content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-10-19\n</ADDITIONAL_METADATA>`,
+  });
+}
+
+function agyPlanner(content: string, extra: Record<string, unknown> = {}): string {
+  return agyLine('PLANNER_RESPONSE', {
+    thinking: 'segredo do monólogo',
+    content,
+    tool_calls: [],
+    input_tokens: 10,
+    output_tokens: 5,
+    cache_read_tokens: 0,
+    ...extra,
+  });
+}
+
+/** Escreve o transcript em `<raiz>/brain/<id>/.system_generated/logs/transcript.jsonl`. */
+function writeAgyTranscript(root: string, id: string, lines: string[]): string {
+  const path = join(root, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+  mkdirSync(join(path, '..'), { recursive: true });
+  writeFileSync(path, `${lines.join('\n')}\n`, 'utf8');
+  return path;
+}
+
+const AGY_LINES = [
+  agyUser('revise o arquivo X'),
+  agyPlanner('', { tool_calls: [{ name: 'view_file', args: { AbsolutePath: 'X' } }] }),
+  agyLine('GENERIC', { content: 'saída longa da ferramenta' }),
+  agyPlanner('Revisão concluída.'),
+  agyLine('CHECKPOINT'),
+];
+
+describe('parseRecapLine — formato do Antigravity', () => {
+  it('USER_INPUT com envelope → só o miolo do <USER_REQUEST>', () => {
+    expect(parseRecapLine(agyUser('revise o arquivo X'))).toEqual({ role: 'user', text: 'revise o arquivo X' });
+  });
+
+  it('USER_INPUT só com <SYSTEM_MESSAGE> (ou metadado) → undefined', () => {
+    expect(parseRecapLine(agyLine('USER_INPUT', { content: '<SYSTEM_MESSAGE>\nsistema\n</SYSTEM_MESSAGE>' }))).toBeUndefined();
+    expect(parseRecapLine(agyLine('USER_INPUT', { content: '<USER_SETTINGS_CHANGE>\nmodel\n</USER_SETTINGS_CHANGE>' }))).toBeUndefined();
+  });
+
+  it('USER_INPUT sem envelope nenhum → o content inteiro', () => {
+    expect(parseRecapLine(agyLine('USER_INPUT', { content: 'pedido cru' }))).toEqual({ role: 'user', text: 'pedido cru' });
+  });
+
+  it('PLANNER_RESPONSE com thinking e content vazio → undefined (o thinking nunca vaza)', () => {
+    expect(parseRecapLine(agyPlanner('', { thinking: 'segredo' }))).toBeUndefined();
+    expect(parseRecapLine(agyPlanner('   ', { thinking: 'segredo' }))).toBeUndefined();
+  });
+
+  it('PLANNER_RESPONSE com content → assistant, sem thinking nem tool_calls', () => {
+    const turn = parseRecapLine(agyPlanner('Revisão concluída.', { tool_calls: [{ name: 'run_command', args: {} }] }));
+    expect(turn).toEqual({ role: 'assistant', text: 'Revisão concluída.' });
+  });
+
+  it('GENERIC, SYSTEM_MESSAGE e CHECKPOINT → undefined', () => {
+    expect(parseRecapLine(agyLine('GENERIC', { content: 'saída' }))).toBeUndefined();
+    expect(parseRecapLine(agyLine('SYSTEM_MESSAGE', { content: 'sistema' }))).toBeUndefined();
+    expect(parseRecapLine(agyLine('CHECKPOINT', { content: 'cp' }))).toBeUndefined();
+  });
+
+  it('o corte em max vale igual', () => {
+    const turn = parseRecapLine(agyPlanner('x'.repeat(RECAP_ITEM_MAX * 2)));
+    expect(turn?.text.length).toBeLessThanOrEqual(RECAP_ITEM_MAX);
+  });
+
+  it('buildRecap sobre linhas do Antigravity monta o resumo com os rótulos', () => {
+    const recap = buildRecap(AGY_LINES, 'pt-BR');
+    expect(recap).toContain('revise o arquivo X');
+    expect(recap).toContain('Revisão concluída.');
+    expect(recap).not.toContain('segredo');
+    expect(recap).not.toContain('saída longa');
+    expect(recap).not.toContain('ADDITIONAL_METADATA');
+    // Mesmos rótulos e mesmo separador do resumo do Claude.
+    expect(recap).toBe(buildRecap([userLine('revise o arquivo X'), assistantLine('Revisão concluída.')], 'pt-BR'));
+  });
+});
+
+describe('findAntigravityTranscript / lastAssistantTextOf / readRecap — Antigravity', () => {
+  const saved = process.env.BRIDGE_ANTIGRAVITY_HOME;
+  afterEach(() => {
+    if (saved === undefined) delete process.env.BRIDGE_ANTIGRAVITY_HOME;
+    else process.env.BRIDGE_ANTIGRAVITY_HOME = saved;
+  });
+
+  it('usa o session.transcriptPath quando o arquivo existe', async () => {
+    const path = writeAgyTranscript(tmpDir('bridge-agy-recap-'), AGY_ID, AGY_LINES);
+    expect(await findAntigravityTranscript({ transcriptPath: path, agentSessionId: 'outro-id' })).toBe(path);
+    const cwd = tmpDir('bridge-recap-cwd-');
+    const home = tmpDir('bridge-recap-');
+    expect(await lastAssistantTextOf(home, { cwd, agent: 'antigravity', transcriptPath: path })).toBe('Revisão concluída.');
+    const recap = await readRecap({ home, cwd, agentSessionId: AGY_ID, agent: 'antigravity', transcriptPath: path, lang: 'pt-BR' });
+    expect(recap.text).toContain('revise o arquivo X');
+    expect(recap.text).toContain('Revisão concluída.');
+  });
+
+  it('sem transcriptPath cai no BRIDGE_ANTIGRAVITY_HOME/brain/<id>', async () => {
+    const root = tmpDir('bridge-agy-home-');
+    process.env.BRIDGE_ANTIGRAVITY_HOME = root;
+    const path = writeAgyTranscript(root, AGY_ID, AGY_LINES);
+    expect(await findAntigravityTranscript({ agentSessionId: AGY_ID })).toBe(path);
+    expect(await findAntigravityTranscript({ resumeRequested: AGY_ID })).toBe(path);
+    const cwd = tmpDir('bridge-recap-cwd-');
+    const home = tmpDir('bridge-recap-');
+    expect(await lastAssistantTextOf(home, { cwd, agent: 'antigravity', agentSessionId: AGY_ID })).toBe('Revisão concluída.');
+    const recap = await readRecap({ home, cwd, agentSessionId: AGY_ID, agent: 'antigravity', lang: 'pt-BR' });
+    expect(recap.text).toContain('Revisão concluída.');
+  });
+
+  it('transcriptPath que não existe → fallback pelo id', async () => {
+    const root = tmpDir('bridge-agy-home-');
+    process.env.BRIDGE_ANTIGRAVITY_HOME = root;
+    const path = writeAgyTranscript(root, AGY_ID, AGY_LINES);
+    const sumido = join(tmpDir('bridge-agy-recap-'), 'nao-existe.jsonl');
+    expect(await findAntigravityTranscript({ transcriptPath: sumido, agentSessionId: AGY_ID })).toBe(path);
+  });
+
+  it('id com travessia não sai da raiz brain', async () => {
+    const root = tmpDir('bridge-agy-home-');
+    process.env.BRIDGE_ANTIGRAVITY_HOME = root;
+    // Um transcript plantado FORA de brain/, alcançável só por `..`.
+    const fora = join(root, '.system_generated', 'logs', 'transcript.jsonl');
+    mkdirSync(join(fora, '..'), { recursive: true });
+    writeFileSync(fora, agyPlanner('não devia sair'), 'utf8');
+    mkdirSync(join(root, 'brain'), { recursive: true });
+    expect(await findAntigravityTranscript({ agentSessionId: '..' })).toBeUndefined();
+    expect(await findAntigravityTranscript({ agentSessionId: '..\\..' })).toBeUndefined();
+    // Id ABSOLUTO: o `join` o pendura dentro de brain/, nunca na raiz do disco.
+    // Um transcript de verdade no caminho absoluto prova que ele não é lido.
+    const abs = tmpDir('bridge-agy-abs-');
+    const plantado = join(abs, '.system_generated', 'logs', 'transcript.jsonl');
+    mkdirSync(join(plantado, '..'), { recursive: true });
+    writeFileSync(plantado, agyPlanner('não devia sair'), 'utf8');
+    expect(await findAntigravityTranscript({ agentSessionId: abs })).toBeUndefined();
+    expect(await findAntigravityTranscript({ agentSessionId: 'C:\\x' })).toBeUndefined();
+    expect(await findAntigravityTranscript({ agentSessionId: '/etc' })).toBeUndefined();
+  });
+
+  it('sem id nem transcript → undefined / transcript-not-found', async () => {
+    process.env.BRIDGE_ANTIGRAVITY_HOME = tmpDir('bridge-agy-home-');
+    const cwd = tmpDir('bridge-recap-cwd-');
+    const home = tmpDir('bridge-recap-');
+    expect(await lastAssistantTextOf(home, { cwd, agent: 'antigravity' })).toBeUndefined();
+    expect(await lastAssistantTextOf(home, { cwd, agent: 'antigravity', agentSessionId: AGY_ID })).toBeUndefined();
+    const recap = await readRecap({ home, cwd, agentSessionId: AGY_ID, agent: 'antigravity', lang: 'pt-BR' });
+    expect(recap.reason).toBe('transcript-not-found');
+  });
+
+  it('sessão Claude não lê o transcriptPath (o caminho do Claude segue igual)', async () => {
+    const path = writeAgyTranscript(tmpDir('bridge-agy-recap-'), AGY_ID, AGY_LINES);
+    const home = tmpDir('bridge-recap-');
+    const cwd = tmpDir('bridge-recap-cwd-');
+    expect(await lastAssistantTextOf(home, { cwd, agent: 'claude', transcriptPath: path, agentSessionId: AGY_ID })).toBeUndefined();
+  });
+});
+
+/**
+ * A fala do turno atual e bordas. A última fala só vale se vier
+ * DEPOIS do último pedido do dono: num turno que só chamou ferramenta (ou
+ * deu erro), a fala do turno anterior é resposta de OUTRA pergunta, e o
+ * `bridge ask` a entregaria como se fosse desta.
+ */
+describe('lastAssistantTextOf — só a fala do turno atual', () => {
+  const saved = process.env.BRIDGE_ANTIGRAVITY_HOME;
+  afterEach(() => {
+    if (saved === undefined) delete process.env.BRIDGE_ANTIGRAVITY_HOME;
+    else process.env.BRIDGE_ANTIGRAVITY_HOME = saved;
+  });
+
+  it('Claude: user → assistant → user sem resposta → undefined', async () => {
+    const home = tmpDir('bridge-recap-');
+    const cwd = tmpDir('bridge-recap-cwd-');
+    writeTranscript(home, cwd, REQUESTED, [
+      userLine('primeira pergunta'),
+      assistantLine('resposta velha'),
+      userLine('segunda pergunta'),
+      JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: {} }] } }),
+      JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', content: 'ok' }] } }),
+    ]);
+    expect(await lastAssistantTextOf(home, { cwd, agentSessionId: REQUESTED })).toBeUndefined();
+  });
+
+  it('Claude: envelope e meta depois da fala não contam como pedido novo', async () => {
+    const home = tmpDir('bridge-recap-');
+    const cwd = tmpDir('bridge-recap-cwd-');
+    writeTranscript(home, cwd, REQUESTED, [
+      userLine('pergunta'),
+      assistantLine('resposta atual'),
+      userLine('<system-reminder>lembrete</system-reminder>'),
+      userLine('injetado', { isMeta: true }),
+    ]);
+    expect(await lastAssistantTextOf(home, { cwd, agentSessionId: REQUESTED })).toBe('resposta atual');
+  });
+
+  it('Antigravity: USER_INPUT → PLANNER_RESPONSE → USER_INPUT → PLANNER_RESPONSE só com tool_calls → undefined', async () => {
+    const path = writeAgyTranscript(tmpDir('bridge-agy-recap-'), AGY_ID, [
+      agyUser('primeira pergunta'),
+      agyPlanner('resposta velha'),
+      agyUser('segunda pergunta'),
+      agyPlanner('', { tool_calls: [{ name: 'run_command', args: {} }] }),
+      agyLine('GENERIC', { content: 'erro da ferramenta' }),
+    ]);
+    const home = tmpDir('bridge-recap-');
+    const cwd = tmpDir('bridge-recap-cwd-');
+    expect(await lastAssistantTextOf(home, { cwd, agent: 'antigravity', transcriptPath: path })).toBeUndefined();
+  });
+
+  it('Antigravity: <SYSTEM_MESSAGE> depois da fala não é pedido novo', async () => {
+    const path = writeAgyTranscript(tmpDir('bridge-agy-recap-'), AGY_ID, [
+      agyUser('pergunta'),
+      agyPlanner('resposta atual'),
+      agyLine('USER_INPUT', { content: '<SYSTEM_MESSAGE>\nsistema\n</SYSTEM_MESSAGE>' }),
+    ]);
+    const home = tmpDir('bridge-recap-');
+    const cwd = tmpDir('bridge-recap-cwd-');
+    expect(await lastAssistantTextOf(home, { cwd, agent: 'antigravity', transcriptPath: path })).toBe('resposta atual');
+  });
+
+  it('Antigravity: GENERIC maior que a cauda antes da última fala → a fala ainda é achada', async () => {
+    const enorme = agyLine('GENERIC', { content: 'y'.repeat(LAST_ASSISTANT_TAIL_BYTES + 1024) });
+    const path = writeAgyTranscript(tmpDir('bridge-agy-recap-'), AGY_ID, [
+      agyUser('pergunta'),
+      enorme,
+      agyPlanner('Revisão concluída.'),
+    ]);
+    const home = tmpDir('bridge-recap-');
+    const cwd = tmpDir('bridge-recap-cwd-');
+    expect(await lastAssistantTextOf(home, { cwd, agent: 'antigravity', transcriptPath: path })).toBe('Revisão concluída.');
+  });
+});
+
+describe('bordas do formato Antigravity', () => {
+  it('USER_INPUT com <SYSTEM_MESSAGE> ANTES do <USER_REQUEST> → só o pedido', () => {
+    const line = agyLine('USER_INPUT', {
+      content: '<SYSTEM_MESSAGE>\nsistema\n</SYSTEM_MESSAGE>\n<USER_REQUEST>\nrevise o arquivo X\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nmeta\n</ADDITIONAL_METADATA>',
+    });
+    expect(parseRecapLine(line)).toEqual({ role: 'user', text: 'revise o arquivo X' });
+  });
+});
+
+/**
+ * O `/reply` do `bridge ask` quer a fala com a FORMA: quebra de
+ * linha, linha em branco e recuo (um diff, um bloco de código) chegam
+ * intactos; só escape e controle saem, linha a linha. Sem `shape`, o achatado
+ * de sempre.
+ */
+describe('lastAssistantTextOf({ shape: true }) — a fala com a forma', () => {
+  const FALA = 'Achei 2 problemas:\n\n```diff\n+    return x\n```\n\x1b[31m  - recuado\x1b[0m';
+  const FORMA = 'Achei 2 problemas:\n\n```diff\n+    return x\n```\n  - recuado';
+
+  it('Claude: blocos `text` juntos com quebra de linha, linha a linha sanitizada', async () => {
+    const home = tmpDir('bridge-recap-');
+    const cwd = tmpDir('bridge-recap-cwd-');
+    writeTranscript(home, cwd, REQUESTED, [
+      userLine('pergunta'),
+      JSON.stringify({
+        type: 'assistant',
+        message: { content: [{ type: 'text', text: FALA }, { type: 'tool_use', name: 'Bash' }, { type: 'text', text: 'fim' }] },
+      }),
+    ]);
+    expect(await lastAssistantTextOf(home, { cwd, agentSessionId: REQUESTED }, { shape: true })).toBe(`${FORMA}\nfim`);
+    // Sem `shape`, o achatado de sempre (uma linha só).
+    expect(await lastAssistantTextOf(home, { cwd, agentSessionId: REQUESTED })).toBe(
+      'Achei 2 problemas: ```diff + return x ``` - recuado fim',
+    );
+  });
+
+  it('Antigravity: o `content` do PLANNER_RESPONSE com a forma', async () => {
+    const path = writeAgyTranscript(tmpDir('bridge-agy-recap-'), AGY_ID, [agyUser('pergunta'), agyPlanner(`\n${FALA}\n\n`)]);
+    const home = tmpDir('bridge-recap-');
+    const cwd = tmpDir('bridge-recap-cwd-');
+    expect(await lastAssistantTextOf(home, { cwd, agent: 'antigravity', transcriptPath: path }, { shape: true })).toBe(FORMA);
+  });
+
+  it('sem corte de RECAP_ITEM_MAX: fala longa chega inteira', async () => {
+    const home = tmpDir('bridge-recap-');
+    const cwd = tmpDir('bridge-recap-cwd-');
+    const longa = Array.from({ length: 40 }, (_, i) => `linha ${i} ${'x'.repeat(40)}`).join('\n');
+    writeTranscript(home, cwd, REQUESTED, [userLine('pergunta'), assistantLine(longa)]);
+    expect(await lastAssistantTextOf(home, { cwd, agentSessionId: REQUESTED }, { shape: true })).toBe(longa);
   });
 });

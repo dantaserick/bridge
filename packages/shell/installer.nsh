@@ -52,6 +52,12 @@
 !include "WordFunc.nsh"
 !insertmacro WordReplace
 
+; 0.20.2: o instalador declara DPI awareness no manifesto. Sem isso, num
+; monitor a 150% o Windows desenha a janela em 96 dpi e estica o bitmap --
+; texto e botoes saem borrados ("app dos anos 90"). Comando global do NSIS 3,
+; vale em qualquer ponto do script; o MUI2 estica o bitmap da lateral sozinho.
+ManifestDPIAware true
+
 ; Avisa o Windows que o ambiente mudou (HWND_BROADCAST, WM_SETTINGCHANGE,
 ; SMTO_ABORTIFHUNG, 5 s). `$$` é o `$` do PowerShell escapado pro NSIS, e
 ; `\$\"` é a aspa dupla que o C# do `DllImport` precisa.

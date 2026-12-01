@@ -80,6 +80,13 @@ function bridgeProcesses(needles: string[]): ProcInfo[] {
     // `-EncodedCommand` é sempre de ferramenta de terminal (o Bridge nunca
     // lança nada assim) e o base64 pode conter qualquer coisa por acaso.
     if (cmd.includes('-encodedcommand')) return false;
+    // Test runner e fixture de teste nunca são processo do Bridge (ele não
+    // lança arquivo de teste), mas casavam o needle `packages/core`: um vitest
+    // de outro agente/projeto rodando em paralelo deixava um
+    // `packages\core\test\fake-agent.cjs` vivo e o cenário "fila" acusava
+    // órfão que não era dele. `--test` exato: o `--test-type` do Chromium/
+    // Electron do próprio Bridge não pode cair aqui.
+    if (/\s--test(\s|$)/.test(cmd) || /packages[\\/][^\\/]+[\\/]test[\\/]/i.test(cmd)) return false;
     return wanted.some((n) => cmd.includes(n));
   });
 }
@@ -344,6 +351,59 @@ function makeArgvClaude(dir: string): void {
   writeFileSync(join(dir, 'claude.cmd'), ['@echo off', `echo ${ARGV_MARK} %*`, ''].join('\r\n'), 'utf8');
 }
 
+/** A marca que os agentes falsos que ecoam imprimem antes de cada prompt recebido. */
+const PROMPT_MARK = 'bridge-e2e-prompt';
+
+/**
+ * O `claude.cmd` falso do cenário do roteiro (e do de uso do Antigravity): um agente que ECOA
+ * cada linha que chega no stdin e fica vivo.
+ *
+ * Os outros falsos deste arquivo não servem aqui. O `makeFakeClaude` termina
+ * em `pause > nul`, e `pause` sai na PRIMEIRA tecla — o roteiro digita, o
+ * processo morre e o runner reporta `aborted: 'exited'` em vez de rodar. Este
+ * precisa das três coisas ao mesmo tempo: responder `--version` (o
+ * `adapter.available()` do core pergunta antes de criar a sessão), ecoar o
+ * que foi digitado (é o que o cenário lê no `.xterm-rows` pra provar que o
+ * prompt chegou ao TERMINAL, e não só ao bus de eventos) e continuar de pé
+ * entre um passo e o outro.
+ *
+ * O eco é EXPLÍCITO, escrito pelo próprio agente falso: depender do eco do
+ * ConPTY seria depender do modo de console que o `node` deixa ligado.
+ */
+function makeScriptClaude(dir: string): void {
+  mkdirSync(dir, { recursive: true });
+  const agent = [
+    "const MARK = '" + PROMPT_MARK + "';",
+    "let buffer = '';",
+    "process.stdin.setEncoding('utf8');",
+    "process.stdin.on('data', (chunk) => {",
+    '  buffer += chunk;',
+    '  let cut = buffer.search(/[\\r\\n]/);',
+    '  while (cut >= 0) {',
+    '    const line = buffer.slice(0, cut).trim();',
+    '    buffer = buffer.slice(cut + 1);',
+    "    if (line) process.stdout.write(MARK + ' ' + line + '\\r\\n');",
+    '    cut = buffer.search(/[\\r\\n]/);',
+    '  }',
+    '});',
+    'process.stdin.resume();',
+    '// Sem isto o processo sairia quando o stdin não tivesse mais nada pendente.',
+    'setInterval(() => {}, 3600000);',
+    '',
+  ].join('\n');
+  writeFileSync(join(dir, 'script-agent.cjs'), agent, 'utf8');
+  const cmd = [
+    '@echo off',
+    'if "%~1"=="--version" (',
+    '  echo 0.0.0-bridge-e2e',
+    '  exit /b 0',
+    ')',
+    `"${process.execPath}" "%~dp0script-agent.cjs"`,
+    '',
+  ].join('\r\n');
+  writeFileSync(join(dir, 'claude.cmd'), cmd, 'utf8');
+}
+
 /**
  * A env do processo com uma pasta no COMEÇO do `PATH` (o `claude` falso).
  *
@@ -359,6 +419,148 @@ function envWithBin(dir: string): NodeJS.ProcessEnv {
   }
   env.Path = `${dir};${process.env.Path ?? process.env.PATH ?? ''}`;
   return env;
+}
+
+/** O id de conversa que o `agy` falso manda em todo hook. */
+const AGY_CONVERSA = 'conv-e2e-1';
+
+/** As fixtures medidas do core que o `agy` falso imprime. */
+const CORE_FIXTURES = join(REPO_ROOT, 'packages', 'core', 'test', 'fixtures');
+
+/** A linha que faz o `agy` falso abrir o diálogo de permissão (cenário de uso do Antigravity). */
+const AGY_PERMISSION_TRIGGER = 'bridge-e2e-permissao';
+
+/** A marca que o `agy` falso imprime com a tecla que o diálogo recebeu. */
+const KEY_MARK = 'bridge-e2e-tecla';
+
+/** O arquivo (na pasta do transcript) onde o `agy` falso grava a tecla crua do diálogo. */
+const KEYS_FILE = 'teclas.txt';
+
+/**
+ * O `agy.cmd` falso: o `makeScriptClaude` com os
+ * HOOKS do Antigravity mandados pelo próprio agente.
+ *
+ * O agy real lê o `hooks.json` global e roda o wrapper que o Bridge grava lá;
+ * aqui o falso chama o MESMO shim, com o MESMO token `@env`, direto — o que
+ * está sob prova é o caminho `BRIDGE_SESSION` do ambiente do PTY → shim →
+ * core, não o `cmd /c` do agy (esse o teste unitário do wrapper cobre).
+ *
+ * Ao subir manda um turno vazio (`PreInvocation` → `Stop` `NO_TOOL_CALL`) e
+ * fica `done`, que é o que o `bridge ask` procura pra reaproveitar. Cada
+ * linha do stdin vira: eco com `PROMPT_MARK`, um par `USER_INPUT` +
+ * `PLANNER_RESPONSE` no transcript (o formato real) e outro turno de
+ * hooks — o `Stop` é o `done` que o roteiro de 1 passo do `ask` espera.
+ *
+ * 0.22.0 (cenário de uso do Antigravity), dois papéis a mais:
+ * - `agy -p /usage --output-format json` (o leitor de limites do core) imprime
+ *   a fixture REAL `agy-usage.json` e sai 0, sem hook nenhum — o core roda
+ *   isso fora de sessão, com o env sem `BRIDGE_*`. O ramo vem ANTES do eco do
+ *   argv no `.cmd`: o stdout é o JSON que o core lê, e nada mais;
+ * - a linha `AGY_PERMISSION_TRIGGER` faz o que o agy real faz antes do
+ *   diálogo de permissão (M5): `PreToolUse` de `run_command` com o comando, e
+ *   depois a tela crua de `agy-permission.txt` (o mesmo `dir`) — do OSC 9 do
+ *   pedido até o rodapé, que é o redesenho inteiro do diálogo a partir da
+ *   linha 1, numa tela limpa antes (`ESC[2J`). O começo do arquivo (spinner
+ *   com linhas absolutas da tela do dono) deixaria resto de texto nas linhas
+ *   que o redesenho não cobre. A PRÓXIMA entrada é a resposta do diálogo: vai
+ *   crua pro `teclas.txt` da pasta do transcript e volta na tela com
+ *   `KEY_MARK`, sem passar pelo corte em linhas.
+ *
+ * O stdin em modo cru, como o TUI de verdade: no modo de linha do console a
+ * tecla do diálogo (`'4'`, sem Enter — M5) nunca chegaria ao processo.
+ */
+function makeFakeAgy(dir: string, transcriptPath: string): void {
+  mkdirSync(dir, { recursive: true });
+  const raw = readFileSync(join(CORE_FIXTURES, 'agy-permission.txt'), 'utf8');
+  const redraw = raw.indexOf('\u001b]9;');
+  if (redraw < 0) throw new Error('agy-permission.txt sem o OSC 9 do pedido');
+  writeFileSync(join(dir, 'agy-permissao.raw'), `\u001b[2J${raw.slice(redraw)}`, 'utf8');
+  const agent = [
+    "const { spawnSync } = require('node:child_process');",
+    "const { appendFileSync, readFileSync } = require('node:fs');",
+    `const MARK = ${JSON.stringify(PROMPT_MARK)};`,
+    `const KEY_MARK = ${JSON.stringify(KEY_MARK)};`,
+    `const CONV = ${JSON.stringify(AGY_CONVERSA)};`,
+    `const TRANSCRIPT = ${JSON.stringify(transcriptPath)};`,
+    `const ARTIFACTS = ${JSON.stringify(dirname(transcriptPath))};`,
+    `const KEYS = ${JSON.stringify(join(dirname(transcriptPath), KEYS_FILE))};`,
+    `const USAGE = ${JSON.stringify(join(CORE_FIXTURES, 'agy-usage.json'))};`,
+    `const PERMISSION = ${JSON.stringify(join(dir, 'agy-permissao.raw'))};`,
+    `const TRIGGER = ${JSON.stringify(AGY_PERMISSION_TRIGGER)};`,
+    'function hook(event, body) {',
+    "  spawnSync(process.execPath, [process.env.BRIDGE_SHIM, '@env', event], {",
+    '    input: JSON.stringify(body),',
+    "    stdio: ['pipe', 'ignore', 'ignore'],",
+    '    windowsHide: true,',
+    '  });',
+    '}',
+    'function begin() {',
+    "  hook('PreInvocation', { conversationId: CONV, transcriptPath: TRANSCRIPT, artifactDirectoryPath: ARTIFACTS, workspacePaths: [], modelName: 'auto' });",
+    '}',
+    'function turn() {',
+    '  begin();',
+    "  hook('Stop', { conversationId: CONV, terminationReason: 'NO_TOOL_CALL', fullyIdle: true });",
+    '}',
+    'function start() {',
+    '  turn();',
+    '  let step = 0;',
+    "  let buffer = '';",
+    '  let dialog = false;',
+    '  if (process.stdin.isTTY) process.stdin.setRawMode(true);',
+    "  process.stdin.setEncoding('utf8');",
+    "  process.stdin.on('data', (chunk) => {",
+    '    if (dialog) {',
+    '      dialog = false;',
+    '      appendFileSync(KEYS, chunk);',
+    "      process.stdout.write('\\r\\n' + KEY_MARK + ' ' + JSON.stringify(chunk) + '\\r\\n');",
+    '      return;',
+    '    }',
+    '    buffer += chunk;',
+    '    let cut = buffer.search(/[\\r\\n]/);',
+    '    while (cut >= 0) {',
+    '      const line = buffer.slice(0, cut).trim();',
+    '      buffer = buffer.slice(cut + 1);',
+    '      if (line === TRIGGER) {',
+    '        begin();',
+    "        hook('PreToolUse', { conversationId: CONV, toolCall: { name: 'run_command', args: { CommandLine: 'dir', toolSummary: 'dir' } } });",
+    "        process.stdout.write(readFileSync(PERMISSION, 'utf8'));",
+    '        dialog = true;',
+    '      } else if (line) {',
+    "        process.stdout.write(MARK + ' ' + line + '\\r\\n');",
+    '        appendFileSync(',
+    '          TRANSCRIPT,',
+    "          JSON.stringify({ step_index: step, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\\n' + line + '\\n</USER_REQUEST>' }) + '\\n' +",
+    "            JSON.stringify({ step_index: step + 1, source: 'MODEL', type: 'PLANNER_RESPONSE', thinking: 'segredo-e2e', content: 'resposta: ' + line, tool_calls: [] }) + '\\n',",
+    '        );',
+    '        step += 2;',
+    '        turn();',
+    '      }',
+    '      cut = buffer.search(/[\\r\\n]/);',
+    '    }',
+    '  });',
+    '  process.stdin.resume();',
+    '  setInterval(() => {}, 3600000);',
+    '}',
+    "if (process.argv.includes('/usage')) process.stdout.write(readFileSync(USAGE, 'utf8'));",
+    'else start();',
+    '',
+  ].join('\n');
+  writeFileSync(join(dir, 'agy-agent.cjs'), agent, 'utf8');
+  const cmd = [
+    '@echo off',
+    'if "%~1"=="--version" (',
+    '  echo 0.0.0-bridge-e2e',
+    '  exit /b 0',
+    ')',
+    'if "%~1"=="-p" (',
+    `  "${process.execPath}" "%~dp0agy-agent.cjs" %*`,
+    '  exit /b',
+    ')',
+    `echo ${ARGV_MARK} %*`,
+    `"${process.execPath}" "%~dp0agy-agent.cjs"`,
+    '',
+  ].join('\r\n');
+  writeFileSync(join(dir, 'agy.cmd'), cmd, 'utf8');
 }
 
 /**
@@ -450,6 +652,28 @@ test.describe('Bridge — e2e do app empacotável', () => {
     }
     repoParentDir = tmp('bridge-e2e-repo-');
     taskRepo = makeTaskRepo(repoParentDir);
+    // Subir QUALQUER agente grava a skill `bridge-peer-review` em
+    // `~/.claude` e `~/.gemini/config`, e o Antigravity grava o `hooks.json`
+    // global. O e2e nunca toca nos reais da máquina: as variáveis apontam
+    // pra uma pasta temporária e todo `electron.launch` daqui espalha o
+    // `process.env` (direto ou por `envWithBin`), então o core de cada cenário
+    // herda. Os cenários que precisam das suas próprias apontam por cima.
+    const agentConfigDir = tmp('bridge-e2e-agent-config-');
+    process.env.BRIDGE_CLAUDE_CONFIG_DIR = join(agentConfigDir, 'claude');
+    process.env.BRIDGE_GEMINI_CONFIG_DIR = join(agentConfigDir, 'gemini');
+    process.env.BRIDGE_ANTIGRAVITY_HOME = join(agentConfigDir, 'antigravity-cli');
+    // A raiz das transcrições que o monitor de uso e o resumo do core leem.
+    // Pasta que não existe = nenhuma transcrição; sem isto o core varreria o
+    // `~/.claude/projects` real da máquina. Os dois cenários de uso apontam
+    // pra fixture deles por cima. O `resume` não depende dela: o veredito sai
+    // do `SessionStart`, e o Claude Code real dele grava as transcrições onde
+    // sempre gravou (esta variável só vale pro core).
+    process.env.BRIDGE_CLAUDE_HOME = join(agentConfigDir, 'claude-home-vazio');
+    // Se houver um `agy` real instalado, sem isto o core de todo cenário o
+    // acharia (`where.exe`/instalador) e rodaria o `agy -p /usage` de verdade
+    // na subida. Caminho que não existe = "não tem agy"; os dois cenários do
+    // Antigravity apontam pro falso deles por cima.
+    process.env.BRIDGE_ANTIGRAVITY_BIN = join(agentConfigDir, 'sem-agy', 'agy.exe');
   });
 
   test.afterAll(async () => {
@@ -974,8 +1198,9 @@ test.describe('Bridge — e2e do app empacotável', () => {
     // os três botões que a Task 3 pôs abaixo dela.
     await expect(win.locator('.tab-surface:visible .pane-hint')).toBeVisible();
     const emptyActions = win.locator('.tab-surface:visible .pane-hint-actions button');
-    await expect(emptyActions).toHaveCount(3);
-    await expect(emptyActions.nth(2)).toHaveText('Fechar painel');
+    // 0.21.0: shell, Claude Code, Antigravity, fechar.
+    await expect(emptyActions).toHaveCount(4);
+    await expect(emptyActions.nth(3)).toHaveText('Fechar painel');
 
     // --------------------- 3. Ctrl+Shift+X fecha o painel E a aba com ele
     await win.keyboard.press('Control+Shift+X');
@@ -1517,7 +1742,8 @@ test.describe('Bridge — e2e do app empacotável', () => {
     expect(shim.stdout, `statusline: ${shim.stdout}`).toBe('');
 
     // E o mesmo payload acendeu as barras da sidebar, pelo `usage.changed`.
-    const faixa = win.locator('.sidebar-limits');
+    // A faixa do CLAUDE: a do Antigravity mora logo abaixo, com `data-agent` próprio.
+    const faixa = win.locator('.sidebar-limits[data-agent="claude"]');
     await expect(faixa).toBeVisible({ timeout: 30_000 });
     await expect(faixa.locator('.limit-row')).toHaveCount(2);
     // `role="meter"` com o valor: é um medidor, não uma figura com legenda.
@@ -2845,11 +3071,9 @@ test.describe('Bridge — e2e do app empacotável', () => {
     };
 
     /**
-     * Os itens do menu "☰" do cabeçalho da sidebar. Só os CINCO últimos: o
+     * Os itens do menu "☰" do cabeçalho da sidebar. Só os QUATRO últimos: o
      * "Ativar avisos" existe só quando a permissão de notificação ainda não
      * foi dada, e afirmar sobre ele seria afirmar sobre o estado do Windows.
-     * (Eram quatro até a 0.13.0; o "Gravar" da 0.14.0 entrou entre "Uso…" e
-     * "Configurações…".)
      */
     const headerMenuTail = async (): Promise<string[]> => {
       const menu = win.locator('.header-menu');
@@ -2859,7 +3083,7 @@ test.describe('Bridge — e2e do app empacotável', () => {
       const texts = await list.locator('button').allTextContents();
       await win.keyboard.press('Escape');
       await expect(list).toHaveCount(0);
-      return texts.slice(-5);
+      return texts.slice(-4);
     };
 
     /** O seletor de Configurações → Aparência, aberto e fechado aqui. */
@@ -2890,13 +3114,12 @@ test.describe('Bridge — e2e do app empacotável', () => {
     await expect(footer).toHaveText(['Nova tarefa', 'Workspace']);
     await expect(footer.nth(0)).toHaveAttribute('title', 'Nova tarefa (Ctrl+Shift+Alt+N)');
     await expect(footer.nth(1)).toHaveAttribute('title', 'Novo workspace (Ctrl+Shift+N)');
-    await expect(hint).toHaveText(['Abrir shell', 'Abrir Claude Code', 'Fechar painel']);
+    await expect(hint).toHaveText(['Abrir shell', 'Abrir Claude Code', 'Abrir Antigravity', 'Fechar painel']);
     await expect(hint.nth(0)).toHaveAttribute('title', 'Abrir um shell neste painel (Enter)');
     expect(await headerMenuTail()).toEqual([
       'Marcar todas como lidas',
       'Alternar sidebar',
       'Uso…',
-      'Gravar',
       'Configurações…',
     ]);
 
@@ -2953,15 +3176,14 @@ test.describe('Bridge — e2e do app empacotável', () => {
       'Mark all as read',
       'Toggle sidebar',
       'Usage…',
-      'Record',
       'Settings…',
     ]);
 
     // ------------------------- superfície 2: os botões do painel vazio
-    await expect(hint).toHaveText(['Open shell', 'Open Claude Code', 'Close pane'], { timeout: 20_000 });
+    await expect(hint).toHaveText(['Open shell', 'Open Claude Code', 'Open Antigravity', 'Close pane'], { timeout: 20_000 });
     await expect(hint.nth(0)).toHaveAttribute('title', 'Open a shell in this pane (Enter)');
     await expect(hint.nth(1)).toHaveAttribute('title', 'Start Claude Code in this pane (Ctrl+Shift+C)');
-    await expect(hint.nth(2)).toHaveAttribute('title', 'Close this pane (Ctrl+Shift+X)');
+    await expect(hint.nth(3)).toHaveAttribute('title', 'Close this pane (Ctrl+Shift+X)');
 
     // ---------------------- superfície 3: o menu "⋯" do workspace
     const menuEn = await menuTexts();
@@ -3036,7 +3258,7 @@ test.describe('Bridge — e2e do app empacotável', () => {
     const devolta = await api<ConfigView>('/api/config', { method: 'PATCH', body: { ui: { language: 'pt-BR' } } });
     expect(devolta.languageResolved).toBe('pt-BR');
     await expect(footer).toHaveText(['Nova tarefa', 'Workspace'], { timeout: 20_000 });
-    await expect(hint).toHaveText(['Abrir shell', 'Abrir Claude Code', 'Fechar painel'], { timeout: 20_000 });
+    await expect(hint).toHaveText(['Abrir shell', 'Abrir Claude Code', 'Abrir Antigravity', 'Fechar painel'], { timeout: 20_000 });
     // Com prazo, como a asserção gêmea em inglês: o título só muda quando o
     // `config.changed` do `/ws` chega, e ele vem DEPOIS do 200 do PATCH.
     await expect(win.locator('.session-row .ring.needs-input')).toHaveAttribute('title', 'esperando você', {
@@ -3065,6 +3287,852 @@ test.describe('Bridge — e2e do app empacotável', () => {
     const leftovers = bridgeProcesses(needles).filter((p) => !before.some((b) => b.pid === p.pid));
     expect(leftovers, `processos órfãos: ${JSON.stringify(leftovers, null, 2)}`).toEqual([]);
     const ptyLeft = ptyProcesses().filter((p) => !beforePty.has(p.pid));
+    expect(ptyLeft, `PTYs órfãos: ${JSON.stringify(ptyLeft, null, 2)}`).toEqual([]);
+  });
+
+  /**
+   * Cenário do roteiro (0.14.0) — **a rota de roteiro** que o `bridge ask` usa.
+   *
+   * O roteiro é o que faz um pedido ao agente ser de verdade e mesmo assim
+   * repetível: o core DIGITA o prompt no PTY da sessão de agente e só digita o
+   * seguinte quando o agente reporta `done` pelo hook. Nada disso é
+   * observável num teste puro ao mesmo tempo — aqui o caminho é o inteiro:
+   * rota → `ScriptRunner` → `pty.write` → terminal na tela, com os eventos
+   * descendo por um WebSocket de verdade.
+   *
+   * O cenário faz o papel do agente: pra cada `script.step { phase: 'sent' }`
+   * que vê no `/ws?events=script`, ele manda um `POST /hooks/<sid>/Stop` — o
+   * mesmo hook que o Claude Code manda quando termina o turno. É isso que
+   * libera o passo seguinte; sem ele o roteiro fica em `waiting` pra sempre,
+   * de propósito (sem timeout escondido).
+   *
+   * No fim, um segundo `POST` que ninguém acompanha: o roteiro fica em curso,
+   * esperando um `done` que não vem, e o `DELETE` o cancela.
+   */
+  test('roteiro: POST /script digita dois prompts no PTY esperando o Stop de cada um, e o DELETE cancela o roteiro em curso', async () => {
+    test.setTimeout(300_000);
+
+    const scriptProfileDir = tmp('bridge-e2e-script-profile-');
+    const scriptUserDataDir = tmp('bridge-e2e-script-userdata-');
+    const scriptWorkspaceDir = tmp('bridge-e2e-script-ws-');
+    const scriptBinDir = tmp('bridge-e2e-script-bin-');
+    makeScriptClaude(scriptBinDir);
+    writeFileSync(join(scriptProfileDir, 'config.json'), JSON.stringify({ port: 0 }), 'utf8');
+
+    const needles = [
+      'packages\\core',
+      'packages/core',
+      'packages\\shell',
+      'packages/shell',
+      scriptProfileDir,
+      scriptUserDataDir,
+    ];
+    const before = bridgeProcesses(needles);
+    const beforePty = new Set(ptyProcesses().map((p) => p.pid));
+
+    app = await electron.launch({
+      args: ['packages/shell', `--user-data-dir=${scriptUserDataDir}`],
+      cwd: REPO_ROOT,
+      env: {
+        ...envWithBin(scriptBinDir),
+        BRIDGE_DEV: '0',
+        BRIDGE_PROFILE_DIR: scriptProfileDir,
+        BRIDGE_UI_DIR: UI_DIR,
+        BRIDGE_HEADLESS_ERRORS: '1',
+        BRIDGE_TEST_FOLDER: scriptWorkspaceDir,
+      },
+      timeout: 60_000,
+    });
+
+    win = await app.firstWindow({ timeout: 60_000 });
+    await win.waitForLoadState('domcontentloaded');
+    await expect(win.locator('.status-strip')).toBeVisible({ timeout: 30_000 });
+    const inst = await waitForInstance(scriptProfileDir, 20_000);
+
+    const api = async <T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<{ status: number; body: T }> => {
+      const res = await fetch(`http://127.0.0.1:${inst.port}${path}`, {
+        method: init.method ?? 'GET',
+        headers: {
+          authorization: `Bearer ${inst.token}`,
+          ...(init.body === undefined ? {} : { 'content-type': 'application/json' }),
+        },
+        body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      });
+      const text = await res.text();
+      return { status: res.status, body: (text === '' ? undefined : JSON.parse(text)) as T };
+    };
+
+    // ------------------------------ workspace com um "Claude Code" (o falso)
+    await win.keyboard.press('Control+Shift+N');
+    const dialog = win.locator('.dialog');
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole('button', { name: 'Escolher…' }).click();
+    await expect(dialog.locator('#ws-cwd')).toHaveValue(scriptWorkspaceDir);
+    await expect(dialog.locator('.dialog-check input[type="checkbox"]')).toBeChecked();
+    await dialog.locator('#ws-cwd').click();
+    await win.keyboard.press('Enter');
+    await expect(dialog).toHaveCount(0, { timeout: 60_000 });
+
+    interface StateSession {
+      id: string;
+      kind: string;
+      agent?: string;
+    }
+    const sessionsOf = async (): Promise<StateSession[]> =>
+      (await api<{ sessions: StateSession[] }>('/api/state')).body.sessions;
+    await expect
+      .poll(async () => (await sessionsOf()).map((x) => `${x.kind}:${x.agent ?? '-'}`), { timeout: 60_000 })
+      .toEqual(['agent:claude']);
+    const sessionId = (await sessionsOf())[0]!.id;
+    await expect(win.locator('.xterm-screen')).toHaveCount(1, { timeout: 30_000 });
+
+    /** Um hook como o shim manda: token na query, sem `Origin`, corpo JSON. */
+    const stopErros: string[] = [];
+    const hook = async (event: string, extra: Record<string, unknown> = {}): Promise<void> => {
+      const res = await fetch(
+        `http://127.0.0.1:${inst.port}/hooks/${sessionId}/${event}?token=${encodeURIComponent(inst.token)}`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ session_id: 'e2e-roteiro', hook_event_name: event, ...extra }),
+        },
+      );
+      if (res.status !== 200) stopErros.push(`POST /hooks/<sid>/${event} → ${res.status}`);
+    };
+
+    /**
+     * O turno que o Claude Code faria depois de receber um prompt:
+     * `UserPromptSubmit` (a sessão vai pra `running`) e, no fim, `Stop` (ela
+     * volta pra `done`) — que é o estado por que o roteiro está esperando.
+     *
+     * Os DOIS são necessários, e o motivo é o contrato do runner: só conta o
+     * estado que MUDA depois do `\r`. Sem o `running` no meio, o segundo `Stop`
+     * cairia numa sessão que já estava `done`, não emitiria `session.state`
+     * nenhum, e o passo 2 esperaria pra sempre.
+     *
+     * Chamado de dentro do ouvinte do socket, então NÃO afirma nada aqui: uma
+     * asserção que estourasse dentro de um `void` viraria rejeição sem dono. A
+     * falha é guardada e conferida no corpo do teste.
+     */
+    const turnoDoAgente = async (): Promise<void> => {
+      try {
+        await hook('UserPromptSubmit', { prompt: 'e2e' });
+        await hook('Stop', { stop_hook_active: false });
+      } catch (err) {
+        stopErros.push(err instanceof Error ? err.message : String(err));
+      }
+    };
+
+    // ================= 1. o socket ANTES do POST (a ordem que a CLI também usa)
+    interface ScriptFrame {
+      type: string;
+      sessionId?: string;
+      index?: number;
+      total?: number;
+      phase?: string;
+      steps?: number;
+      aborted?: string;
+    }
+    const frames: ScriptFrame[] = [];
+    const socket = new WebSocket(
+      `ws://127.0.0.1:${inst.port}/ws?token=${encodeURIComponent(inst.token)}&events=script`,
+    );
+    const fim = new Promise<void>((resolve, reject) => {
+      socket.addEventListener('error', () => reject(new Error('o /ws?events=script não abriu')));
+      socket.addEventListener('close', () => reject(new Error('o /ws fechou antes do script.finished')));
+      socket.addEventListener('message', (ev) => {
+        const frame = JSON.parse(String(ev.data)) as ScriptFrame;
+        if (frame.type !== 'hello') frames.push(frame);
+        if (frame.sessionId !== sessionId) return;
+        // O papel do agente: cada prompt enviado vira um turno completo de
+        // hooks, como o Claude Code faria.
+        if (frame.type === 'script.step' && frame.phase === 'sent') void turnoDoAgente();
+        if (frame.type === 'script.finished') resolve();
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      socket.addEventListener('open', () => resolve(), { once: true });
+      socket.addEventListener('error', () => reject(new Error('o /ws?events=script não abriu')), { once: true });
+    });
+
+    const UM = 'bridge-e2e-roteiro-passo-um';
+    const DOIS = 'bridge-e2e-roteiro-passo-dois';
+    const aceito = await api<{ total: number }>(`/api/sessions/${sessionId}/script`, {
+      method: 'POST',
+      body: {
+        version: 1,
+        steps: [
+          { prompt: UM, typingMs: 0, pauseMs: 0, waitFor: 'done' },
+          { prompt: DOIS, typingMs: 0, pauseMs: 0, waitFor: 'done' },
+        ],
+      },
+    });
+    expect(aceito.status).toBe(202);
+    expect(aceito.body).toEqual({ total: 2 });
+
+    /*
+     * O roteiro anda por hook, não por relógio: quem resolve é o `Stop`. O
+     * prazo aqui é do TESTE (o produto não tem timeout, de propósito), e ele
+     * existe pra falhar dizendo o que chegou em vez de estourar o teste inteiro
+     * cinco minutos depois sem nenhuma pista.
+     */
+    let guarda: NodeJS.Timeout | undefined;
+    await Promise.race([
+      fim,
+      new Promise<void>((_, reject) => {
+        guarda = setTimeout(
+          () =>
+            reject(
+              new Error(
+                `o roteiro não terminou em 90 s. eventos: ${JSON.stringify(frames)}; ` +
+                  `hooks Stop com erro: ${stopErros.join(' | ') || '(nenhum)'}`,
+              ),
+            ),
+          90_000,
+        );
+      }),
+    ]).finally(() => {
+      if (guarda) clearTimeout(guarda);
+      socket.close();
+    });
+    expect(stopErros, `os hooks do turno falharam: ${stopErros.join(' | ')}`).toEqual([]);
+
+    // A sequência exata de todo passo, sem evento de pré-espera.
+    expect(frames.map((f) => `${f.index}:${f.phase ?? f.type}`)).toEqual([
+      '0:typing',
+      '0:sent',
+      '0:waiting',
+      '0:done',
+      '1:typing',
+      '1:sent',
+      '1:waiting',
+      '1:done',
+      'undefined:script.finished',
+    ]);
+    expect(frames.every((f) => f.sessionId === sessionId)).toBe(true);
+    expect(frames.at(-1)).toEqual({ type: 'script.finished', sessionId, steps: 2 });
+
+    // ------------------- os dois prompts chegaram ao TERMINAL, nesta ordem
+    const screenText = (): Promise<string> =>
+      win.evaluate(() => (document.querySelector('.xterm-rows')?.textContent ?? '').replace(/ /g, ' '));
+    await expect
+      .poll(screenText, { timeout: 30_000, intervals: [250], message: 'o prompt do passo 1 não apareceu no xterm' })
+      .toContain(`${PROMPT_MARK} ${UM}`);
+    await expect
+      .poll(screenText, { timeout: 30_000, intervals: [250], message: 'o prompt do passo 2 não apareceu no xterm' })
+      .toContain(`${PROMPT_MARK} ${DOIS}`);
+    const tela = await screenText();
+    expect(tela.indexOf(`${PROMPT_MARK} ${UM}`)).toBeLessThan(tela.indexOf(`${PROMPT_MARK} ${DOIS}`));
+
+    // ------------------------------------- e o roteiro terminou de verdade
+    const parado = await api<{ running: boolean; index: number; total: number }>(
+      `/api/sessions/${sessionId}/script`,
+    );
+    expect(parado.status).toBe(200);
+    expect(parado.body).toEqual({ running: false, index: 0, total: 0 });
+
+    // ===================== 2. um roteiro que ninguém acompanha, e o DELETE
+    const solto = await api<{ total: number }>(`/api/sessions/${sessionId}/script`, {
+      method: 'POST',
+      body: { version: 1, steps: [{ prompt: 'bridge-e2e-roteiro-solto', typingMs: 0, waitFor: 'done' }] },
+    });
+    expect(solto.status).toBe(202);
+    expect(solto.body).toEqual({ total: 1 });
+
+    // O 202 aconteceu de verdade: há roteiro EM CURSO nesta sessão, esperando
+    // o `done` que ninguém vai mandar (o socket já fechou). Poll: logo depois
+    // do 202 o passo ainda pode estar em `typing`/`sent`.
+    await expect
+      .poll(
+        async () =>
+          (await api<{ running: boolean; total: number; phase?: string }>(`/api/sessions/${sessionId}/script`)).body,
+        { timeout: 20_000, intervals: [250] },
+      )
+      .toMatchObject({ running: true, total: 1, phase: 'waiting' });
+
+    // E o `DELETE` o cancela — senão a sessão ficaria em 409 até morrer.
+    const cancelado = await api<undefined>(`/api/sessions/${sessionId}/script`, { method: 'DELETE' });
+    expect(cancelado.status).toBe(204);
+
+    // -------------------------------------- fechar → nada sobrevive ao app
+    const corePid = inst.pid;
+    expect(alive(corePid)).toBe(true);
+    await app.close();
+    await expect.poll(() => alive(corePid), { timeout: 30_000 }).toBe(false);
+    const leftovers = bridgeProcesses(needles).filter((p) => !before.some((b) => b.pid === p.pid));
+    expect(leftovers, `processos órfãos: ${JSON.stringify(leftovers, null, 2)}`).toEqual([]);
+    const ptyLeft = ptyProcesses().filter((p) => !beforePty.has(p.pid));
+    expect(ptyLeft, `PTYs órfãos: ${JSON.stringify(ptyLeft, null, 2)}`).toEqual([]);
+  });
+
+  /**
+   * Cenário do Antigravity (0.21.0) — **o Antigravity de ponta a ponta**.
+   *
+   * O `agy` é um `.cmd` falso (o CLI real nunca roda no e2e), mas tudo em
+   * volta dele é de verdade: o atalho da UI, o `launch` do adaptador, o shim
+   * `bridge-hook.cjs` com o token `@env` lendo o `BRIDGE_SESSION` do ambiente
+   * do PTY, a rota de hooks com a guarda de escopo e a de formato, a recap
+   * lendo o `transcript.jsonl` pelo `transcriptPath` do hook, a CLI `bridge
+   * ask` pelo bundle e a promoção de um `agy` digitado num shell.
+   *
+   * O `~/.gemini`/`~/.claude` do dono nunca entram: as três variáveis
+   * `BRIDGE_GEMINI_CONFIG_DIR`, `BRIDGE_CLAUDE_CONFIG_DIR` e
+   * `BRIDGE_ANTIGRAVITY_HOME` apontam pra pastas temporárias desta rodada (com
+   * o falso no PATH o core acha o agy e grava o `hooks.json` na subida).
+   */
+  test('antigravity: Ctrl+Shift+A sobe o agy falso, os hooks @env chegam pelo wrapper, a guarda responde deny, `bridge ask` recebe a resposta e `agy` num shell promove a linha', async () => {
+    test.setTimeout(300_000);
+
+    const agyProfileDir = tmp('bridge-e2e-agy-profile-');
+    const agyUserDataDir = tmp('bridge-e2e-agy-userdata-');
+    const agyWorkspaceDir = tmp('bridge-e2e-agy-ws-');
+    const agyBinDir = tmp('bridge-e2e-agy-bin-');
+    const agyDataDir = tmp('bridge-e2e-agy-dados-');
+    const geminiConfigDir = tmp('bridge-e2e-agy-gemini-');
+    const claudeConfigDir = tmp('bridge-e2e-agy-claude-');
+    const agyHomeDir = tmp('bridge-e2e-agy-home-');
+    const foraDir = tmp('bridge-e2e-agy-fora-');
+    const transcriptPath = join(agyDataDir, 'transcript.jsonl');
+    makeFakeAgy(agyBinDir, transcriptPath);
+    writeFileSync(join(agyProfileDir, 'config.json'), JSON.stringify({ port: 0 }), 'utf8');
+
+    // A pasta do falso entra nos needles: o `node agy-agent.cjs` mora nela, e
+    // um que sobrevivesse ao app seria órfão desta rodada.
+    const needles = [
+      'packages\\core',
+      'packages/core',
+      'packages\\shell',
+      'packages/shell',
+      agyProfileDir,
+      agyUserDataDir,
+      agyBinDir,
+    ];
+    const before = bridgeProcesses(needles);
+    const beforePty = new Set(ptyProcesses().map((p) => p.pid));
+
+    app = await electron.launch({
+      args: ['packages/shell', `--user-data-dir=${agyUserDataDir}`],
+      cwd: REPO_ROOT,
+      env: {
+        ...envWithBin(agyBinDir),
+        BRIDGE_ANTIGRAVITY_BIN: join(agyBinDir, 'agy.cmd'),
+        BRIDGE_DEV: '0',
+        BRIDGE_PROFILE_DIR: agyProfileDir,
+        BRIDGE_UI_DIR: UI_DIR,
+        BRIDGE_HEADLESS_ERRORS: '1',
+        BRIDGE_TEST_FOLDER: agyWorkspaceDir,
+        BRIDGE_GEMINI_CONFIG_DIR: geminiConfigDir,
+        BRIDGE_CLAUDE_CONFIG_DIR: claudeConfigDir,
+        BRIDGE_ANTIGRAVITY_HOME: agyHomeDir,
+      },
+      timeout: 60_000,
+    });
+
+    win = await app.firstWindow({ timeout: 60_000 });
+    await win.waitForLoadState('domcontentloaded');
+    await expect(win.locator('.status-strip')).toBeVisible({ timeout: 30_000 });
+    const inst = await waitForInstance(agyProfileDir, 20_000);
+
+    const api = async <T>(path: string): Promise<T> => {
+      const res = await fetch(`http://127.0.0.1:${inst.port}${path}`, {
+        headers: { authorization: `Bearer ${inst.token}` },
+      });
+      if (!res.ok) throw new Error(`GET ${path} → ${res.status} ${await res.text()}`);
+      return (await res.json()) as T;
+    };
+    interface StateSession {
+      tag?: string;
+      id: string;
+      paneId: string;
+      kind: string;
+      state: string;
+      agent?: string;
+      agentSessionId?: string;
+      transcriptPath?: string;
+      hosted?: { agent: string; since: number };
+      scopeBlocks?: { count: number; paths: string[] };
+    }
+    const sessionsOf = async (): Promise<StateSession[]> =>
+      (await api<{ sessions: StateSession[] }>('/api/state')).sessions;
+    const sessionOf = async (id: string): Promise<StateSession | undefined> =>
+      (await sessionsOf()).find((s) => s.id === id);
+    interface Reply {
+      sessionId: string;
+      agent: string | null;
+      state: string;
+      text: string | null;
+    }
+
+    // O core achou o falso no PATH e garantiu o `hooks.json` NA PASTA DA
+    // RODADA — a prova de que a variável desviou a escrita do `~/.gemini`.
+    expect(existsSync(join(geminiConfigDir, 'hooks.json'))).toBe(true);
+    expect(existsSync(join(geminiConfigDir, 'bridge-hook.cmd'))).toBe(true);
+
+    /** Um hook pelo shim de verdade, com o `@env` do jeito que o wrapper do agy chama. */
+    const shim = (
+      sessionId: string,
+      event: string,
+      body: Record<string, unknown>,
+    ): { status: number | null; stdout: string; stderr: string } => {
+      const run = spawnSync(process.execPath, [HOOK_SHIM, '@env', event], {
+        input: JSON.stringify(body),
+        encoding: 'utf8',
+        windowsHide: true,
+        env: { ...process.env, BRIDGE_PORT: String(inst.port), BRIDGE_TOKEN: inst.token, BRIDGE_SESSION: sessionId },
+      });
+      return { status: run.status, stdout: run.stdout, stderr: run.stderr };
+    };
+    /** O texto de um painel, sem NBSP (o xterm desenha espaço como ` `). */
+    const paneText = (paneId: string): Promise<string> =>
+      win.evaluate(
+        (id) => (document.querySelector(`[data-pane-id="${id}"] .xterm-rows`)?.textContent ?? '').replace(/ /g, ' '),
+        paneId,
+      );
+
+    // ------------------------------------------ 1. workspace SEM agente
+    await win.keyboard.press('Control+Shift+N');
+    const dialog = win.locator('.dialog');
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole('button', { name: 'Escolher…' }).click();
+    await expect(dialog.locator('#ws-cwd')).toHaveValue(agyWorkspaceDir);
+    await dialog.locator('.dialog-check input[type="checkbox"]').uncheck();
+    await dialog.locator('#ws-cwd').click();
+    await win.keyboard.press('Enter');
+    await expect(dialog).toHaveCount(0, { timeout: 60_000 });
+
+    // ======================== 2. Ctrl+Shift+A sobe o Antigravity no painel
+    await win.locator('.tab-surface .pane').first().click();
+    await win.keyboard.press('Control+Shift+A');
+    await expect
+      .poll(async () => (await sessionsOf()).map((s) => `${s.kind}:${s.agent ?? '-'}`), { timeout: 60_000 })
+      .toEqual(['agent:antigravity']);
+    const agy = (await sessionsOf())[0]!;
+
+    // O argv que o `launch` montou: sem `--settings` (o agy não tem) e sem
+    // `--model` (o CLI não aceita; o modelo troca no TUI).
+    await expect
+      .poll(() => paneText(agy.paneId), { timeout: 60_000, intervals: [500], message: 'o agy falso não imprimiu o argv' })
+      .toContain(ARGV_MARK);
+    const argvLine = (await paneText(agy.paneId)).split(ARGV_MARK)[1] ?? '';
+    expect(argvLine).not.toContain('--settings');
+    expect(argvLine).not.toContain('--model');
+
+    // O `PreInvocation`/`Stop` da subida chegaram pelo shim `@env` — o único
+    // jeito de o core saber a conversa e o transcript desta sessão.
+    await expect
+      .poll(
+        async () => {
+          const s = await sessionOf(agy.id);
+          return `${s?.state}:${s?.agentSessionId}`;
+        },
+        { timeout: 60_000, intervals: [250], message: 'os hooks @env da subida não chegaram' },
+      )
+      .toBe(`done:${AGY_CONVERSA}`);
+    expect((await sessionOf(agy.id))?.transcriptPath).toBe(transcriptPath);
+    const row = win.locator('[data-sidebar-row="session"]');
+    await expect(row.locator('.session-label')).toHaveText('antigravity', { timeout: 20_000 });
+
+    // Transcript ainda não existe: a recap não inventa resposta.
+    expect(await api<Reply>(`/api/sessions/${agy.id}/reply`)).toEqual({
+      sessionId: agy.id,
+      agent: 'antigravity',
+      state: 'done',
+      text: null,
+    });
+
+    // ====================== 3. guarda de escopo e de formato pelo shim
+    const fora = shim(agy.id, 'PreToolUse', {
+      conversationId: AGY_CONVERSA,
+      toolCall: { name: 'write_to_file', args: { TargetFile: join(foraDir, 'alheio.ts') } },
+    });
+    expect(fora.status, `shim falhou: ${fora.stderr}`).toBe(0);
+    const deny = JSON.parse(fora.stdout) as { decision?: string; reason?: unknown };
+    // O formato do agy: `decision` + `reason`, nada do
+    // `hookSpecificOutput` do Claude.
+    expect(deny.decision, `resposta: ${fora.stdout}`).toBe('deny');
+    expect(typeof deny.reason).toBe('string');
+    expect(deny).not.toHaveProperty('hookSpecificOutput');
+    expect((await sessionOf(agy.id))?.scopeBlocks?.count).toBe(1);
+
+    await expect(row.locator('.session-badge.scope-blocked')).toHaveText('🛡 1', { timeout: 20_000 });
+
+    // Um hook de formato CLAUDE nesta sessão de agy: `{}` e nada
+    // gravado — nem o id da conversa, nem o estado.
+    const alheio = shim(agy.id, 'Stop', { session_id: 'sess-claude-x' });
+    expect(alheio.status, `shim falhou: ${alheio.stderr}`).toBe(0);
+    expect(JSON.parse(alheio.stdout)).toEqual({});
+    const depoisDoAlheio = await sessionOf(agy.id);
+    expect(depoisDoAlheio?.agentSessionId).toBe(AGY_CONVERSA);
+    expect(depoisDoAlheio?.state).toBe('done');
+
+    // Liberado DENTRO do workspace: o core responde `{}`, e no agy 1.4.2 `{}`
+    // é deny (medido em 21/10/2026). O shim troca por `ask`, que devolve a
+    // decisão à política do próprio agy. O `Stop` depois devolve a sessão a `done`
+    // pro passo 4.
+    const dentro = shim(agy.id, 'PreToolUse', {
+      conversationId: AGY_CONVERSA,
+      toolCall: { name: 'read_file', args: { AbsolutePath: join(agyWorkspaceDir, 'package.json') } },
+    });
+    expect(dentro.status, `shim falhou: ${dentro.stderr}`).toBe(0);
+    expect(JSON.parse(dentro.stdout)).toEqual({ decision: 'ask' });
+    const fecha = shim(agy.id, 'Stop', { conversationId: AGY_CONVERSA, terminationReason: 'done', fullyIdle: true });
+    expect(fecha.status, `shim falhou: ${fecha.stderr}`).toBe(0);
+    await expect.poll(async () => (await sessionOf(agy.id))?.state, { timeout: 20_000 }).toBe('done');
+
+    // ===================== 4. `bridge ask` de um SHELL do mesmo workspace
+    await win.keyboard.press('Control+Shift+D');
+    await expect(win.locator('.tab-surface .pane')).toHaveCount(2, { timeout: 20_000 });
+    await win.locator('.tab-surface .pane').filter({ has: win.locator('.pane-hint') }).click();
+    await win.keyboard.press('Enter');
+    await expect
+      .poll(async () => (await sessionsOf()).map((s) => s.kind).sort(), { timeout: 30_000 })
+      .toEqual(['agent', 'shell']);
+    const shell = (await sessionsOf()).find((s) => s.kind === 'shell')!;
+
+    const cliEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      BRIDGE_PROFILE_DIR: agyProfileDir,
+      BRIDGE_PORT: String(inst.port),
+      BRIDGE_TOKEN: inst.token,
+      BRIDGE_SESSION: shell.id,
+    };
+    delete cliEnv.BRIDGE_LANG;
+    const ask = (args: string[]) =>
+      spawnSync(process.execPath, [CLI_BIN, 'ask', ...args], {
+        encoding: 'utf8',
+        windowsHide: true,
+        env: cliEnv,
+        timeout: 90_000,
+      });
+
+    const pedido = ask(['--agent', 'antigravity', 'revise o plano']);
+    expect(pedido.status, `bridge ask falhou: ${pedido.stdout}${pedido.stderr}`).toBe(0);
+    // A sessão que o DONO abriu (Ctrl+Shift+A) nunca é reaproveitada
+    // — o `ask` divide o painel e sobe o "painel do revisor" (`tag:
+    // 'bridge-ask'`), e é a fala DELE (`PLANNER_RESPONSE`) que volta — nunca
+    // o `thinking`.
+    await expect(win.locator('.tab-surface .pane')).toHaveCount(3, { timeout: 30_000 });
+    const revisor = (await sessionsOf()).find((s) => s.kind === 'agent' && s.id !== agy.id)!;
+    expect(revisor.tag).toBe('bridge-ask');
+    expect(pedido.stdout).toContain(`[${revisor.id} · antigravity]`);
+    expect(pedido.stdout).toContain('resposta: revise o plano');
+    expect(pedido.stdout).not.toContain('segredo-e2e');
+    await expect
+      .poll(() => paneText(revisor.paneId), { timeout: 30_000, intervals: [250] })
+      .toContain(`${PROMPT_MARK} revise o plano`);
+    expect((await api<Reply>(`/api/sessions/${revisor.id}/reply`)).text).toBe('resposta: revise o plano');
+    // O painel do dono não recebeu tecla nenhuma.
+    expect(await paneText(agy.paneId)).not.toContain(`${PROMPT_MARK} revise o plano`);
+
+    // O segundo pedido reaproveita o revisor (nenhum painel novo).
+    const pedidoJson = ask(['--agent', 'antigravity', 'segunda volta', '--json']);
+    expect(pedidoJson.status, `bridge ask --json falhou: ${pedidoJson.stdout}${pedidoJson.stderr}`).toBe(0);
+    expect(JSON.parse(pedidoJson.stdout)).toEqual({
+      sessionId: revisor.id,
+      agent: 'antigravity',
+      state: 'done',
+      text: 'resposta: segunda volta',
+    });
+    await expect(win.locator('.tab-surface .pane')).toHaveCount(3);
+
+    // ================= 5. `agy` digitado no shell promove a linha (hospedagem)
+    await win.locator(`[data-pane-id="${shell.paneId}"] .xterm-screen`).click();
+    await win.keyboard.type('agy');
+    await win.keyboard.press('Enter');
+    await expect
+      .poll(
+        async () => {
+          const s = await sessionOf(shell.id);
+          return `${s?.kind}:${s?.hosted?.agent}:${s?.state}:${s?.agentSessionId}`;
+        },
+        { timeout: 60_000, intervals: [250], message: 'o `agy` do shell não promoveu a sessão' },
+      )
+      .toBe(`shell:antigravity:done:${AGY_CONVERSA}`);
+
+    // Com a hospedeira parada, o `SessionStart` de um Claude no
+    // MESMO shell troca a marca e o id da conversa.
+    const troca = shim(shell.id, 'SessionStart', { session_id: 'sess-claude-y', source: 'startup' });
+    expect(troca.status, `shim falhou: ${troca.stderr}`).toBe(0);
+    await expect
+      .poll(
+        async () => {
+          const s = await sessionOf(shell.id);
+          return `${s?.hosted?.agent}:${s?.agentSessionId}`;
+        },
+        { timeout: 20_000, intervals: [250] },
+      )
+      .toBe('claude:sess-claude-y');
+
+    // -------------------------------------- fechar → nada sobrevive ao app
+    const corePid = inst.pid;
+    expect(alive(corePid)).toBe(true);
+    await app.close();
+    await expect.poll(() => alive(corePid), { timeout: 30_000 }).toBe(false);
+    const leftovers = bridgeProcesses(needles).filter((p) => !before.some((b) => b.pid === p.pid));
+    const ptyLeft = ptyProcesses().filter((p) => !beforePty.has(p.pid));
+    // Só os PIDs que o retrato acusou como desta rodada — nunca por nome.
+    for (const p of [...leftovers, ...ptyLeft]) {
+      try {
+        process.kill(p.pid);
+      } catch {
+        // já saiu.
+      }
+    }
+    expect(leftovers, `processos órfãos: ${JSON.stringify(leftovers, null, 2)}`).toEqual([]);
+    expect(ptyLeft, `PTYs órfãos: ${JSON.stringify(ptyLeft, null, 2)}`).toEqual([]);
+  });
+
+  /**
+   * Cenário de uso do Antigravity (0.22.0) — **o painel de uso, as duas faixas
+   * de limite e a permissão do `agy` no desktop**.
+   *
+   * Os dois agentes são falsos (`makeFakeAgy` e `makeScriptClaude`), mas o
+   * resto é de verdade: o spawn do `agy -p /usage` pelo leitor de limites do
+   * core, o `usage.changed` até o painel e a sidebar, os hooks pelo shim, o
+   * detector de tela da permissão do `agy` e a tecla do dono chegando ao PTY
+   * pela rota de entrada. A tela de permissão impressa é a fixture MEDIDA do
+   * core (M5), não desenho inventado.
+   *
+   * Roteiro: workspace com Claude + painel com `agy` → marca do agente nas
+   * duas linhas → (a) painel de uso no Antigravity com o grupo "Gemini Models"
+   * → (b) as faixas de limite do Claude e do Antigravity juntas na sidebar →
+   * (c) a permissão do `agy` vira "aguardando permissão" na linha e sai com a
+   * tecla de negar (`'4'`, M5) digitada pelo dono.
+   */
+  test('uso do antigravity: painel com Gemini Models, as faixas dos dois agentes na sidebar e a permissão do agy aguardando o dono até a tecla', async () => {
+    test.setTimeout(300_000);
+
+    const agyUsoProfileDir = tmp('bridge-e2e-agy-uso-profile-');
+    const agyUsoUserDataDir = tmp('bridge-e2e-agy-uso-userdata-');
+    const agyUsoWorkspaceDir = tmp('bridge-e2e-agy-uso-ws-');
+    const agyUsoBinDir = tmp('bridge-e2e-agy-uso-bin-');
+    const agyUsoDataDir = tmp('bridge-e2e-agy-uso-dados-');
+    const agyUsoGeminiConfigDir = tmp('bridge-e2e-agy-uso-gemini-');
+    const agyUsoClaudeConfigDir = tmp('bridge-e2e-agy-uso-claude-cfg-');
+    const agyUsoClaudeHomeDir = tmp('bridge-e2e-agy-uso-claude-home-');
+    const agyUsoHomeDir = tmp('bridge-e2e-agy-uso-agy-home-');
+    makeFakeAgy(agyUsoBinDir, join(agyUsoDataDir, 'transcript.jsonl'));
+    makeScriptClaude(agyUsoBinDir);
+    writeFileSync(join(agyUsoProfileDir, 'config.json'), JSON.stringify({ port: 0 }), 'utf8');
+    const agyKeys = join(agyUsoDataDir, KEYS_FILE);
+    const keysOf = (path: string): string => (existsSync(path) ? readFileSync(path, 'utf8') : '');
+
+    // Uma conversa do `agy` com tokens de HOJE: sem transcript lido o painel
+    // do Antigravity mostra o estado vazio, e não os cartões de limite.
+    const brainLogs = join(agyUsoHomeDir, 'brain', 'conv-e2e-uso', '.system_generated', 'logs');
+    mkdirSync(brainLogs, { recursive: true });
+    writeFileSync(
+      join(brainLogs, 'transcript_full.jsonl'),
+      `${JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date().toISOString(),
+        input_tokens: 1200,
+        output_tokens: 300,
+        cache_read_tokens: 0,
+      })}\n`,
+      'utf8',
+    );
+
+    const needles = [
+      'packages\\core',
+      'packages/core',
+      'packages\\shell',
+      'packages/shell',
+      agyUsoProfileDir,
+      agyUsoUserDataDir,
+      agyUsoBinDir,
+    ];
+    const before = bridgeProcesses(needles);
+    const beforePty = new Set(ptyProcesses().map((p) => p.pid));
+
+    app = await electron.launch({
+      args: ['packages/shell', `--user-data-dir=${agyUsoUserDataDir}`],
+      cwd: REPO_ROOT,
+      env: {
+        ...envWithBin(agyUsoBinDir),
+        BRIDGE_ANTIGRAVITY_BIN: join(agyUsoBinDir, 'agy.cmd'),
+        BRIDGE_DEV: '0',
+        BRIDGE_PROFILE_DIR: agyUsoProfileDir,
+        BRIDGE_UI_DIR: UI_DIR,
+        BRIDGE_HEADLESS_ERRORS: '1',
+        BRIDGE_TEST_FOLDER: agyUsoWorkspaceDir,
+        BRIDGE_GEMINI_CONFIG_DIR: agyUsoGeminiConfigDir,
+        BRIDGE_CLAUDE_CONFIG_DIR: agyUsoClaudeConfigDir,
+        BRIDGE_CLAUDE_HOME: agyUsoClaudeHomeDir,
+        BRIDGE_ANTIGRAVITY_HOME: agyUsoHomeDir,
+      },
+      timeout: 60_000,
+    });
+
+    win = await app.firstWindow({ timeout: 60_000 });
+    await win.waitForLoadState('domcontentloaded');
+    await expect(win.locator('.status-strip')).toBeVisible({ timeout: 30_000 });
+    const inst = await waitForInstance(agyUsoProfileDir, 20_000);
+
+    interface StateSession {
+      id: string;
+      paneId: string;
+      kind: string;
+      state: string;
+      agent?: string;
+      agentSessionId?: string;
+      question?: { id: string; kind: string } | null;
+    }
+    const sessionsOf = async (): Promise<StateSession[]> => {
+      const res = await fetch(`http://127.0.0.1:${inst.port}/api/state`, {
+        headers: { authorization: `Bearer ${inst.token}` },
+      });
+      if (!res.ok) throw new Error(`GET /api/state → ${res.status}`);
+      return ((await res.json()) as { sessions: StateSession[] }).sessions;
+    };
+    const sessionOf = async (id: string): Promise<StateSession | undefined> =>
+      (await sessionsOf()).find((s) => s.id === id);
+    /** O que o dono digitaria no terminal (`/input` — é entrada do dono). */
+    const typeInto = async (id: string, data: string): Promise<void> => {
+      const res = await fetch(`http://127.0.0.1:${inst.port}/api/sessions/${id}/input`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${inst.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ data }),
+      });
+      expect(res.status, await res.text()).toBe(200);
+    };
+    /** Um hook do Claude Code pelo shim de verdade, com o id da sessão no argv (o jeito do `--settings`). */
+    const claudeHook = (sessionId: string, event: string, body: Record<string, unknown>): void => {
+      const run = spawnSync(process.execPath, [HOOK_SHIM, sessionId, event], {
+        input: JSON.stringify({ session_id: 'sess-e2e-agy-uso', hook_event_name: event, ...body }),
+        encoding: 'utf8',
+        windowsHide: true,
+        env: { ...process.env, BRIDGE_PORT: String(inst.port), BRIDGE_TOKEN: inst.token },
+      });
+      expect(run.status, `shim ${event} falhou: ${run.stderr}`).toBe(0);
+    };
+    /** O texto de um painel do desktop, sem NBSP. */
+    const paneText = (paneId: string): Promise<string> =>
+      win.evaluate(
+        (id) => (document.querySelector(`[data-pane-id="${id}"] .xterm-rows`)?.textContent ?? '').replace(/ /g, ' '),
+        paneId,
+      );
+
+    // ---------------------------- 1. workspace com o Claude (o falso)
+    await win.keyboard.press('Control+Shift+N');
+    const dialog = win.locator('.dialog');
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole('button', { name: 'Escolher…' }).click();
+    await expect(dialog.locator('#ws-cwd')).toHaveValue(agyUsoWorkspaceDir);
+    await expect(dialog.locator('.dialog-check input[type="checkbox"]')).toBeChecked();
+    await dialog.locator('#ws-cwd').click();
+    await win.keyboard.press('Enter');
+    await expect(dialog).toHaveCount(0, { timeout: 60_000 });
+    await expect
+      .poll(async () => (await sessionsOf()).map((s) => `${s.kind}:${s.agent ?? '-'}`), { timeout: 60_000 })
+      .toEqual(['agent:claude']);
+    const claude = (await sessionsOf())[0]!;
+
+    // ----------------------------- 2. o Antigravity no painel ao lado
+    await win.locator('.tab-surface .pane').first().click();
+    await win.keyboard.press('Control+Shift+D');
+    await expect(win.locator('.tab-surface .pane')).toHaveCount(2, { timeout: 20_000 });
+    await win.locator('.tab-surface .pane').filter({ has: win.locator('.pane-hint') }).click();
+    await win.keyboard.press('Control+Shift+A');
+    await expect
+      .poll(async () => (await sessionsOf()).map((s) => `${s.kind}:${s.agent ?? '-'}`).sort(), { timeout: 60_000 })
+      .toEqual(['agent:antigravity', 'agent:claude']);
+    const agy = (await sessionsOf()).find((s) => s.agent === 'antigravity')!;
+    await expect
+      .poll(
+        async () => {
+          const s = await sessionOf(agy.id);
+          return `${s?.state}:${s?.agentSessionId}`;
+        },
+        { timeout: 60_000, intervals: [250], message: 'os hooks @env da subida do agy não chegaram' },
+      )
+      .toBe(`done:${AGY_CONVERSA}`);
+
+    // A marca do agente antes do anel, uma em cada linha.
+    const rows = win.locator('[data-sidebar-row="session"]');
+    await expect(rows).toHaveCount(2, { timeout: 20_000 });
+    const claudeRow = rows.filter({ has: win.locator('.agent-mark.claude') });
+    const agyRow = rows.filter({ has: win.locator('.agent-mark.antigravity') });
+    await expect(claudeRow).toHaveCount(1);
+    await expect(agyRow).toHaveCount(1);
+
+    // Os limites do Claude pela statusline (o caminho do cenário de uso): a
+    // faixa do Claude ganha barras, e o snapshot de um agente não apaga o do
+    // outro (Review Focus 5).
+    claudeHook(claude.id, 'StatusLine', {
+      model: { display_name: 'Fable 5.1', id: 'claude-fable-5-1' },
+      rate_limits: {
+        five_hour: { used_percentage: 68, resets_at: Math.floor(Date.now() / 1000) + 2 * 3600 },
+        seven_day: { used_percentage: 41, resets_at: Math.floor(Date.now() / 1000) + 3 * 86_400 },
+      },
+    });
+
+    // =============== (a) painel de uso → Antigravity → "Gemini Models"
+    // O `/usage` do falso roda na subida do core (e de novo no `Stop` e no
+    // refresh do painel, com o freio de 60 s): os grupos são os da fixture real.
+    await win.keyboard.press('Control+Shift+Y');
+    const painel = win.locator('.usage-panel');
+    await expect(painel).toBeVisible({ timeout: 30_000 });
+    await painel.getByRole('button', { name: 'Antigravity', exact: true }).click();
+    await expect(painel.getByRole('button', { name: 'Antigravity', exact: true })).toHaveAttribute('aria-pressed', 'true');
+    await expect(painel.locator('.usage-limit-group', { hasText: 'Gemini Models' })).toHaveCount(1, { timeout: 60_000 });
+    // As duas janelas do grupo (semana e 5 h), com o grupo no nome do medidor.
+    await expect(painel.locator('.limit-card [role="meter"][aria-label^="Gemini Models · "]')).toHaveCount(2);
+    await win.keyboard.press('Escape');
+    await expect(painel).toHaveCount(0);
+
+    // ======= (b) as duas faixas de limite na sidebar, uma por agente
+    const faixaClaude = win.locator('.sidebar-limits[data-agent="claude"]');
+    const faixaAgy = win.locator('.sidebar-limits[data-agent="antigravity"]');
+    await expect(faixaClaude.locator('[role="meter"]')).toHaveCount(2, { timeout: 30_000 });
+    // No máximo 2 barras (5 h e semana) de UM grupo, com o título do agente.
+    await expect(faixaAgy.locator('[role="meter"]')).toHaveCount(2, { timeout: 30_000 });
+    await expect(faixaAgy.locator('.sidebar-limits-title')).toContainText('Antigravity');
+
+    // ========== (c) a permissão do agy: aguardando o dono, até a tecla
+    await typeInto(agy.id, `${AGY_PERMISSION_TRIGGER}\r`);
+    // O diálogo não manda hook: quem abre a espera é o detector de tela.
+    await expect
+      .poll(async () => (await sessionOf(agy.id))?.question?.kind, {
+        timeout: 30_000,
+        intervals: [250],
+        message: 'o detector não viu o diálogo de permissão do agy falso',
+      })
+      .toBe('permission');
+    await expect(agyRow).toHaveAttribute('aria-label', /esperando você/, { timeout: 20_000 });
+    await expect(agyRow.locator('.session-detail')).toHaveText('aguardando permissão');
+
+    // O dono nega no próprio terminal: o `'4'` (M5), sem Enter. Entrada do
+    // dono apaga a pergunta e devolve a sessão a `running`.
+    await typeInto(agy.id, '4');
+    await expect
+      .poll(() => keysOf(agyKeys), { timeout: 20_000, message: 'a tecla não chegou ao agy falso' })
+      .toBe('4');
+    await expect.poll(() => paneText(agy.paneId), { timeout: 20_000 }).toContain(`${KEY_MARK} "4"`);
+    await expect.poll(async () => (await sessionOf(agy.id))?.question ?? null, { timeout: 20_000 }).toBeNull();
+    await expect.poll(async () => (await sessionOf(agy.id))?.state, { timeout: 20_000 }).toBe('running');
+    await expect(agyRow.locator('.session-detail')).not.toHaveText('aguardando permissão', { timeout: 20_000 });
+    // A sessão do Claude não ganhou pergunta nenhuma.
+    expect((await sessionOf(claude.id))?.question ?? null).toBeNull();
+
+    // -------------------------------------- fechar → nada sobrevive ao app
+    const corePid = inst.pid;
+    expect(alive(corePid)).toBe(true);
+    await app.close();
+    await expect.poll(() => alive(corePid), { timeout: 30_000 }).toBe(false);
+    const leftovers = bridgeProcesses(needles).filter((p) => !before.some((b) => b.pid === p.pid));
+    const ptyLeft = ptyProcesses().filter((p) => !beforePty.has(p.pid));
+    // Só os PIDs que o retrato acusou como desta rodada — nunca por nome.
+    for (const p of [...leftovers, ...ptyLeft]) {
+      try {
+        process.kill(p.pid);
+      } catch {
+        // já saiu.
+      }
+    }
+    expect(leftovers, `processos órfãos: ${JSON.stringify(leftovers, null, 2)}`).toEqual([]);
     expect(ptyLeft, `PTYs órfãos: ${JSON.stringify(ptyLeft, null, 2)}`).toEqual([]);
   });
 });

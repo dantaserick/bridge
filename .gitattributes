@@ -19,3 +19,7 @@
 *.ico binary
 *.woff2 binary
 *.exe binary
+
+# Fixtures de teste são capturas byte a byte (PTY com \r\n significativo):
+# nada de normalização de fim de linha.
+packages/*/test/fixtures/** -text

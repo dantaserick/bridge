@@ -14,6 +14,7 @@ import {
   restoreDecision,
   restoreFailureMessage,
   resumeFailureMessage,
+  agentShortcut,
   shouldSkipRestore,
 } from '../src/restore.js';
 
@@ -193,18 +194,18 @@ describe('panesToRestore', () => {
 
 describe('restoreResumeBanner (0.6.0)', () => {
   it('com id, mostra os 8 primeiros caracteres depois do ponto medio', () => {
-    expect(restoreResumeBanner(PT, '9f1a2b3c-4d5e-6f70-8192-a3b4c5d6e7f8')).toBe(
+    expect(restoreResumeBanner(PT, 'claude', '9f1a2b3c-4d5e-6f70-8192-a3b4c5d6e7f8')).toBe(
       'retomando a sessão anterior do Claude Code · 9f1a2b3c',
     );
   });
 
   it('sem id (Claude que morreu antes do primeiro hook), a frase vai sozinha', () => {
-    expect(restoreResumeBanner(PT)).toBe('retomando a sessão anterior do Claude Code');
-    expect(restoreResumeBanner(PT, '')).toBe(restoreResumeBanner(PT));
+    expect(restoreResumeBanner(PT, 'claude')).toBe('retomando a sessão anterior do Claude Code');
+    expect(restoreResumeBanner(PT, 'claude', '')).toBe(restoreResumeBanner(PT, 'claude'));
   });
 
   it('id mais curto que 8 nao e preenchido nem cortado', () => {
-    expect(restoreResumeBanner(PT, 'abc').endsWith('· abc')).toBe(true);
+    expect(restoreResumeBanner(PT, 'claude', 'abc').endsWith('· abc')).toBe(true);
   });
 
   /**
@@ -212,7 +213,7 @@ describe('restoreResumeBanner (0.6.0)', () => {
    * apareceria literal na tela.
    */
   it('as duas faixas são texto puro, sem escape de terminal', () => {
-    for (const faixa of [restoreHintBanner(PT), restoreResumeBanner(PT, '9f1a2b3c')]) {
+    for (const faixa of [restoreHintBanner(PT, 'claude'), restoreResumeBanner(PT, 'claude', '9f1a2b3c')]) {
       expect(faixa).not.toMatch(/\x1b|\r|\n/);
     }
   });
@@ -222,13 +223,13 @@ describe('bannerFor', () => {
   it('sessão restaurada (id no mapa) do painel certo: banner', () => {
     const p = pane('pane-1', 'tab-1');
     const s = session({ id: 'sess-restored', paneId: 'pane-1' });
-    expect(bannerFor(p, s, new Map([['sess-restored', restoreHintBanner(PT)]]))).toBe(restoreHintBanner(PT));
+    expect(bannerFor(p, s, new Map([['sess-restored', restoreHintBanner(PT, 'claude')]]))).toBe(restoreHintBanner(PT, 'claude'));
   });
 
   it('0.6.0 — o texto vem do MAPA: painel retomado mostra "retomando…"', () => {
     const p = pane('pane-1', 'tab-1', { lastKind: 'agent', lastEndedBy: 'app' });
     const s = session({ id: 'sess-claude', paneId: 'pane-1', kind: 'agent', agent: 'claude' });
-    const resume = restoreResumeBanner(PT, '9f1a2b3c-4d5e');
+    const resume = restoreResumeBanner(PT, 'claude', '9f1a2b3c-4d5e');
     expect(bannerFor(p, s, new Map([['sess-claude', resume]]))).toBe(resume);
   });
 
@@ -237,18 +238,18 @@ describe('bannerFor', () => {
     // abriu um Claude Code de verdade no mesmo painel — a dica não pode migrar.
     const p = pane('pane-1', 'tab-1');
     const s = session({ id: 'sess-new-claude', paneId: 'pane-1', kind: 'agent', agent: 'claude' });
-    expect(bannerFor(p, s, new Map([['sess-restored', restoreHintBanner(PT)]]))).toBeUndefined();
+    expect(bannerFor(p, s, new Map([['sess-restored', restoreHintBanner(PT, 'claude')]]))).toBeUndefined();
   });
 
   it('sem sessão nenhuma no painel: sem banner', () => {
     const p = pane('pane-1', 'tab-1');
-    expect(bannerFor(p, undefined, new Map([['sess-restored', restoreHintBanner(PT)]]))).toBeUndefined();
+    expect(bannerFor(p, undefined, new Map([['sess-restored', restoreHintBanner(PT, 'claude')]]))).toBeUndefined();
   });
 
   it('sessão restaurada mas de OUTRO painel (defensivo): sem banner', () => {
     const p = pane('pane-1', 'tab-1');
     const s = session({ id: 'sess-restored', paneId: 'pane-2' });
-    expect(bannerFor(p, s, new Map([['sess-restored', restoreHintBanner(PT)]]))).toBeUndefined();
+    expect(bannerFor(p, s, new Map([['sess-restored', restoreHintBanner(PT, 'claude')]]))).toBeUndefined();
   });
 
   it('mapa vazio: sem banner mesmo com sessão no painel certo', () => {
@@ -260,38 +261,38 @@ describe('bannerFor', () => {
   it('13/09 — o dono abriu o Claude dentro do shell restaurado: a dica sai', () => {
     const p = pane('pane-1', 'tab-1');
     const s = session({ id: 'sess-restored', paneId: 'pane-1', hosted: { agent: 'claude' } as Session['hosted'] });
-    expect(bannerFor(p, s, new Map([['sess-restored', restoreHintBanner(PT)]]))).toBeUndefined();
+    expect(bannerFor(p, s, new Map([['sess-restored', restoreHintBanner(PT, 'claude')]]))).toBeUndefined();
   });
 
   it.each(['ok', 'fresh'] as const)('13/09 — resume julgado (%s): o "retomando…" sai', (outcome) => {
     const p = pane('pane-1', 'tab-1', { lastKind: 'agent', lastEndedBy: 'app' });
     const s = session({ id: 'sess-claude', paneId: 'pane-1', kind: 'agent', agent: 'claude', resumeOutcome: outcome });
-    expect(bannerFor(p, s, new Map([['sess-claude', restoreResumeBanner(PT, '9f1a2b3c')]]))).toBeUndefined();
+    expect(bannerFor(p, s, new Map([['sess-claude', restoreResumeBanner(PT, 'claude', '9f1a2b3c')]]))).toBeUndefined();
   });
 });
 
 describe('claimPendingHint', () => {
   it('sessão nasceu num painel pendente: devolve o session.id e o banner dele', () => {
     const s = session({ id: 'sess-restored', paneId: 'pane-1' });
-    expect(claimPendingHint(new Map([['pane-1', restoreHintBanner(PT)]]), s)).toEqual({
+    expect(claimPendingHint(new Map([['pane-1', restoreHintBanner(PT, 'claude')]]), s)).toEqual({
       sessionId: 'sess-restored',
-      banner: restoreHintBanner(PT),
+      banner: restoreHintBanner(PT, 'claude'),
     });
   });
 
   it('0.6.0 — cada painel pendente carrega o SEU banner', () => {
-    const resume = restoreResumeBanner(PT, '9f1a2b3c-4d5e');
+    const resume = restoreResumeBanner(PT, 'claude', '9f1a2b3c-4d5e');
     const pending = new Map([
       ['pane-1', resume],
-      ['pane-2', restoreHintBanner(PT)],
+      ['pane-2', restoreHintBanner(PT, 'claude')],
     ]);
     expect(claimPendingHint(pending, session({ id: 'sess-a', paneId: 'pane-1' }))?.banner).toBe(resume);
-    expect(claimPendingHint(pending, session({ id: 'sess-b', paneId: 'pane-2' }))?.banner).toBe(restoreHintBanner(PT));
+    expect(claimPendingHint(pending, session({ id: 'sess-b', paneId: 'pane-2' }))?.banner).toBe(restoreHintBanner(PT, 'claude'));
   });
 
   it('sessão nasceu num painel que não estava esperando: undefined', () => {
     const s = session({ id: 'sess-2', paneId: 'pane-2' });
-    expect(claimPendingHint(new Map([['pane-1', restoreHintBanner(PT)]]), s)).toBeUndefined();
+    expect(claimPendingHint(new Map([['pane-1', restoreHintBanner(PT, 'claude')]]), s)).toBeUndefined();
   });
 
   it('mapa de pendentes vazio: undefined', () => {
@@ -332,14 +333,44 @@ describe('restoreFailureMessage / isPaneAlreadyBusy (R9)', () => {
   });
 });
 
+/**
+ * A faixa e o erro dizem o agente DO PAINEL. Num painel
+ * do `agy` a faixa dizia "sessão anterior do Claude Code · ee9df722" com o id
+ * do `agy`, e o dono leu que o Bridge retomava o Antigravity com id do Claude.
+ */
+describe('restore — texto ciente do agente', () => {
+  it('faixa de retomada do Antigravity cita Antigravity e o id, nunca Claude', () => {
+    const faixa = restoreResumeBanner(PT, 'antigravity', 'ee9df722-0b1c-4d2e-8f30-123456789abc');
+    expect(faixa).toContain('Antigravity');
+    expect(faixa).toContain('ee9df722');
+    expect(faixa).not.toContain('Claude');
+  });
+
+  it('dica do Antigravity cita o agente e o atalho ATUAL passado', () => {
+    const dica = restoreHintBanner(PT, 'antigravity', 'Ctrl+Alt+G');
+    expect(dica).toContain('Antigravity');
+    expect(dica).toContain('Ctrl+Alt+G');
+    expect(dica).not.toContain('Claude');
+  });
+
+  it('dica sem atalho cai no padrão da ação do agente', () => {
+    expect(restoreHintBanner(PT, 'antigravity')).toContain('Ctrl+Shift+A');
+    expect(restoreHintBanner(PT, 'claude')).toBe('sessão anterior era Claude Code · Ctrl+Shift+C pra subir de novo');
+  });
+
+  it('erro de resume do Antigravity nomeia o Antigravity', () => {
+    expect(resumeFailureMessage('sumiu', PT, 'antigravity')).toBe('Não deu pra retomar o Antigravity: sumiu');
+  });
+});
+
 describe('resumeFailureMessage (0.6.0)', () => {
   it('conta o motivo do resume que nao subiu', () => {
-    const msg = resumeFailureMessage(new ApiError('claude não está no PATH', 422, 'agent-unavailable'), PT);
+    const msg = resumeFailureMessage(new ApiError('claude não está no PATH', 422, 'agent-unavailable'), PT, 'claude');
     expect(msg).toBe('Não deu pra retomar o Claude Code: claude não está no PATH');
   });
 
   it('nao-Error tambem vira texto', () => {
-    expect(resumeFailureMessage('sumiu', PT)).toBe('Não deu pra retomar o Claude Code: sumiu');
+    expect(resumeFailureMessage('sumiu', PT, 'claude')).toBe('Não deu pra retomar o Claude Code: sumiu');
   });
 });
 
@@ -589,5 +620,38 @@ describe('pickRestoreMessage (fix round 1)', () => {
 
   it('resume que falhou aparece mesmo quando o shell de queda deu certo (nenhum erro no agregado)', () => {
     expect(pickRestoreMessage(resume, [], PT)).toBe(resume);
+  });
+});
+
+describe('agentShortcut', () => {
+  it('devolve o atalho ATUAL do keybindings.json do dono', () => {
+    expect(agentShortcut('antigravity', { 'agent.antigravity': 'Ctrl+Alt+G' })).toBe('Ctrl+Alt+G');
+    expect(agentShortcut('claude', { 'agent.claude': 'Ctrl+Alt+K' })).toBe('Ctrl+Alt+K');
+  });
+
+  it('sem tabela, sem a linha ou com linha vazia, cai no padrão da ação', () => {
+    expect(agentShortcut('antigravity')).toBe('Ctrl+Shift+A');
+    expect(agentShortcut('claude', { 'agent.antigravity': 'Ctrl+Alt+G' })).toBe('Ctrl+Shift+C');
+    expect(agentShortcut('antigravity', { 'agent.antigravity': '' })).toBe('Ctrl+Shift+A');
+  });
+
+  it('agente sem ação própria (codex/gemini) cai no do Claude', () => {
+    expect(agentShortcut('codex')).toBe('Ctrl+Shift+C');
+  });
+});
+
+describe('restore/recap em inglês com Antigravity', () => {
+  const EN = 'en' as const;
+  it('nomeia o Antigravity e nunca o Claude', () => {
+    for (const texto of [
+      restoreResumeBanner(EN, 'antigravity', 'ee9df722-0b1c'),
+      restoreResumeBanner(EN, 'antigravity'),
+      restoreHintBanner(EN, 'antigravity'),
+      resumeFailureMessage('gone', EN, 'antigravity'),
+    ]) {
+      expect(texto).toContain('Antigravity');
+      expect(texto).not.toContain('Claude');
+    }
+    expect(restoreHintBanner(EN, 'antigravity')).toBe('previous session was Antigravity · Ctrl+Shift+A to start it again');
   });
 });

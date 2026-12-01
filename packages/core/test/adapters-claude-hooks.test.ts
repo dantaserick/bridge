@@ -139,7 +139,8 @@ describe('onHook', () => {
 
   it('PermissionRequest', () => {
     const out = claudeAdapter.onHook('PermissionRequest', load('permission-request'), session, PT);
-    expect(out.change).toEqual({ state: 'needs-input', detail: detailWaiting(PT) });
+    // O diálogo marca a ferramenta — ver `foreignDialogOpen`.
+    expect(out.change).toEqual({ state: 'needs-input', detail: detailWaiting(PT), tool: 'Bash' });
     expect(out.notification).toEqual({ kind: 'needs-input', text: 'Permissão: Bash · rm -rf dist' });
   });
 

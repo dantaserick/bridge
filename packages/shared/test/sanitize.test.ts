@@ -104,3 +104,28 @@ describe('sanitizeDisplay', () => {
     expect(isDisplaySafe('87k ctx · Fable 5.1 · US$ 3,42')).toBe(true);
   });
 });
+
+/**
+ * `keepSpaces` (`bridge ask`): a resposta de outro agente é código,
+ * diff e tabela — o colapso de espaços desmontaria a forma. Só esse passo é
+ * pulado; escape, controle e teto continuam valendo.
+ */
+describe('sanitizeDisplay com keepSpaces', () => {
+  it('preserva espaços repetidos dentro e no começo da linha', () => {
+    expect(sanitizeDisplay('a  |  b', DISPLAY_MAX, { keepSpaces: true })).toBe('a  |  b');
+    expect(sanitizeDisplay('+    x', DISPLAY_MAX, { keepSpaces: true })).toBe('+    x');
+    expect(sanitizeDisplay('    recuado', DISPLAY_MAX, { keepSpaces: true })).toBe('    recuado');
+  });
+
+  it('continua tirando ESC/OSC e controle', () => {
+    const out = sanitizeDisplay(`+    x${ESC}]0;titulo com espaço\u0007  ${ESC}[31mvermelho${ESC}[0m`, DISPLAY_MAX, {
+      keepSpaces: true,
+    });
+    expect(out).toBe('+    x  vermelho');
+    expect(isDisplaySafe(out)).toBe(true);
+  });
+
+  it('sem a opção, o comportamento de sempre (colapsa)', () => {
+    expect(sanitizeDisplay('a  |  b')).toBe('a | b');
+  });
+});

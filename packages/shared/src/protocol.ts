@@ -8,6 +8,7 @@ import type {
   LauncherStatus,
   LayoutSnapshot,
   Notification,
+  PendingQuestion,
   QuotaSnapshot,
   ServerLimit,
   Session,
@@ -15,6 +16,17 @@ import type {
   UsageLimitWindow,
   UsageScanProgress,
 } from './model.js';
+
+/**
+ * Onde um passo de um roteiro de prompts está. A ordem é a da vida do
+ * passo: `typing` (os caracteres entrando no PTY), `sent` (o Enter saiu),
+ * `waiting` (o agente está trabalhando) e `done` (ele terminou este passo).
+ *
+ * Passo com `waitFor: 'none'` para em `sent`: ninguém prometeu esperar o
+ * agente, então não há `done` a anunciar — dizer que terminou seria inventar
+ * um fato que o Bridge não tem.
+ */
+export type ScriptPhase = 'typing' | 'sent' | 'waiting' | 'done';
 
 export type BridgeEvent =
   | { type: 'session.created'; session: Session }
@@ -45,6 +57,8 @@ export type BridgeEvent =
    */
   | { type: 'session.updated'; session: Session }
   | { type: 'session.quota'; id: string; quota: QuotaSnapshot }
+  /** Pergunta aberta do agente; `null` = respondida/limpa. */
+  | { type: 'session.question'; id: string; question: PendingQuestion | null }
   | { type: 'session.exited'; id: string; exitCode: number | null }
   | { type: 'session.removed'; id: string }
   /**
@@ -127,7 +141,26 @@ export type BridgeEvent =
    *
    * Quem quiser reagir a "a sessão acabou" na UI deve usar `session.exited`.
    */
-  | { type: 'pty.exit'; sessionId: string; exitCode: number | null };
+  | { type: 'pty.exit'; sessionId: string; exitCode: number | null }
+  /**
+   * O roteiro de prompts andou um passo.
+   *
+   * Sai QUATRO vezes por passo no caminho completo (`typing`, `sent`,
+   * `waiting`, `done`). O `index` é 0-based e o
+   * `total` viaja junto em todos: quem entrou no meio (um cliente que conectou
+   * agora) desenha a barra sem ter que buscar o roteiro.
+   */
+  | { type: 'script.step'; sessionId: string; index: number; total: number; phase: ScriptPhase }
+  /**
+   * O roteiro acabou. `steps` é quantos passos CONCLUÍRAM — num fim normal é o
+   * tamanho do roteiro; num abortado é onde ele parou.
+   *
+   * `aborted` ausente = terminou inteiro. `'cancelled'` é o `DELETE` (o dono
+   * mudou de ideia); `'exited'` é a sessão tendo morrido no meio — os dois são
+   * desfecho legítimo, e é por isso que o fim é sempre o MESMO evento: quem
+   * escuta desliga o indicador num lugar só.
+   */
+  | { type: 'script.finished'; sessionId: string; steps: number; aborted?: 'cancelled' | 'exited' };
 
 /** Corpo de `GET /api/state` e do `hello` inicial do WS. */
 export interface HelloState {
@@ -153,6 +186,8 @@ export interface HelloState {
    * montado à mão não precisa inventar a resposta.
    */
   instanceAclApplied?: boolean;
+  /** Versão do core em pé (`package.json` do core, fixada no build; `dev` fora dele). */
+  version?: string;
 }
 
 /** O que o cliente manda pelo WS — os dois atalhos que evitam HTTP por tecla. */
@@ -180,6 +215,8 @@ export type KeyAction =
   | 'notifications.jump'
   | 'notifications.panel'
   | 'agent.claude'
+  /** O irmão do `agent.claude`: sobe o Antigravity (`agy`). */
+  | 'agent.antigravity'
   | 'sidebar.toggle'
   | 'settings.open'
   /** ADR-012 — abre o painel "Uso" (limites vivos + consumo do recorte). */
@@ -206,6 +243,10 @@ export const DEFAULT_KEYBINDINGS = {
   'notifications.jump': 'Ctrl+Shift+U',
   'notifications.panel': 'Ctrl+Shift+I',
   'agent.claude': 'Ctrl+Shift+C',
+  // `Ctrl+Shift+Y` (o do plano) já é do `usage.open`. `A` estava livre no
+  // app, no xterm (o `terminalClipboard` só desvia Ctrl+C/V) e no shell (a
+  // `shouldForwardKey` já repassa toda a família `Ctrl+Shift+<tecla>`).
+  'agent.antigravity': 'Ctrl+Shift+A',
   'sidebar.toggle': 'Ctrl+Shift+S',
   'settings.open': 'Ctrl+,',
   'usage.open': 'Ctrl+Shift+Y',

@@ -63,7 +63,9 @@ function linha(o: LinhaOpts): string {
   return JSON.stringify({
     type: 'assistant',
     requestId: `req_${o.id}`,
-    timestamp: o.at ?? '2026-09-06T12:00:00.000Z',
+    // "Agora", e não uma data fixa: com data fixa os testes de recorte `month`
+    // quebravam ao virar o mês (03/10/2026).
+    timestamp: o.at ?? new Date().toISOString(),
     cwd: o.cwd ?? 'C:/projetos/a',
     message: {
       id: o.id,

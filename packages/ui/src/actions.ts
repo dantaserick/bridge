@@ -13,6 +13,7 @@ import type {
 import { ApiError } from './api.js';
 import { tUi } from './i18n.js';
 import type { KeyHandlers } from './keys.js';
+import { paneQueuePosition } from './paneModel.js';
 import { recapFailureMessage, recapInput, recapSentMessage } from './recap.js';
 import { runsAgent, sessionLabel } from './sidebarModel.js';
 import {
@@ -40,8 +41,8 @@ export type ApiFn = <T = unknown>(path: string, options?: ApiOptions) => Promise
 export type ActionLock =
   | KeyAction
   | `pane.openShell:${string}`
-  /** Botão "Abrir Claude Code" do painel vazio: uma trava por painel. */
-  | `pane.openClaude:${string}`
+  /** Botões de agente do painel vazio (Claude Code, Antigravity): uma trava por painel. */
+  | `pane.openAgent:${string}`
   /** ✕ do cabeçalho do painel (e o botão "Fechar painel"): trava por painel. */
   | `pane.close:${string}`
   /** Menu "Dividir" do cabeçalho: split vazio ou adoção de aba, uma trava por painel. */
@@ -239,7 +240,9 @@ export async function reopenWithRecap(deps: ActionDeps, sessionId: string): Prom
     method: 'POST',
     body: { data: recapInput(text, deps.lang) },
   });
-  deps.setStatus(recapSentMessage(text.length, deps.lang));
+  // O agente é o da sessão que recebeu o resumo (Claude ou `agy`).
+  const agent = deps.state.sessions[sessionId]?.agent ?? 'claude';
+  deps.setStatus(recapSentMessage(text.length, deps.lang, agent));
 }
 
 export async function splitFocusedPane(deps: ActionDeps, dir: 'v' | 'h'): Promise<void> {
@@ -309,7 +312,12 @@ export async function newTab(deps: ActionDeps): Promise<void> {
  * botão do painel vazio; o menu abre uma aba nova no workspace da linha, que
  * pode nem ser o ativo — daí a ativação antes de criar a sessão.
  */
-export async function newTabWithSession(deps: ActionDeps, workspaceId: string, kind: 'shell' | 'agent'): Promise<void> {
+export async function newTabWithSession(
+  deps: ActionDeps,
+  workspaceId: string,
+  kind: 'shell' | 'agent',
+  agent?: AgentId,
+): Promise<void> {
   const created = await deps.api<{ tab: Tab; pane?: Pane }>(`/api/workspaces/${workspaceId}/tabs`, {
     method: 'POST',
     body: { kind: 'terminal' },
@@ -317,7 +325,7 @@ export async function newTabWithSession(deps: ActionDeps, workspaceId: string, k
   if (deps.state.activeWorkspaceId !== workspaceId) deps.dispatch({ type: 'activateWorkspace', id: workspaceId });
   deps.dispatch({ type: 'activateTab', workspaceId, tabId: created.tab.id });
   if (!created.pane) return;
-  await createSessionInPane(deps, created.pane.id, kind, kind === 'agent' ? 'claude' : undefined);
+  await createSessionInPane(deps, created.pane.id, kind, kind === 'agent' ? (agent ?? 'claude') : undefined);
 }
 
 /**
@@ -357,22 +365,26 @@ export async function closeTabById(deps: ActionDeps, tabId: string): Promise<voi
 }
 
 /**
- * R1: painel com sessão viva não aceita uma segunda (409). O atalho do Claude
- * então divide primeiro e sobe o agente no painel novo.
+ * R1: painel com sessão viva não aceita uma segunda (409). O atalho do agente
+ * (`Ctrl+Shift+C` do Claude, `Ctrl+Shift+A` do Antigravity) então divide
+ * primeiro e sobe o agente no painel novo. A regra é a mesma pros dois — só o
+ * `agent` do corpo muda; quem diz se o binário existe é o core (422).
  */
-export async function openClaude(deps: ActionDeps): Promise<void> {
+export async function openAgent(deps: ActionDeps, agent: AgentId): Promise<void> {
   const paneId = targetPaneId(deps.state);
   if (!paneId) {
     deps.setStatus(tUi(deps.lang, 'actions.semWorkspace.agente'));
     return;
   }
   let target = paneId;
-  if (liveSessionOfPane(deps.state, paneId)) {
+  // Painel com um agente na fila do escalonador conta como ocupado: o core o
+  // recusaria com 409 `pane-busy`, então o agente novo nasce num split.
+  if (liveSessionOfPane(deps.state, paneId) || paneQueuePosition(deps.state.launcher, paneId) !== undefined) {
     const pane = await deps.api<Pane>(`/api/panes/${paneId}/split`, { method: 'POST', body: { dir: 'v' } });
     target = pane.id;
     deps.dispatch({ type: 'focusPane', paneId: target });
   }
-  await createSessionInPane(deps, target, 'agent', 'claude');
+  await createSessionInPane(deps, target, 'agent', agent);
 }
 
 /** Enter num painel vazio ou encerrado. O core substitui a sessão morta. */
@@ -421,7 +433,7 @@ function closeAgentConfirm(deps: ActionDeps, session: Session): boolean {
  * usuário acabou de mandar subir.
  */
 function creatingSessionIn(deps: ActionDeps, paneId: string): boolean {
-  return deps.inflight.has(`pane.openClaude:${paneId}`) || deps.inflight.has(`pane.openShell:${paneId}`);
+  return deps.inflight.has(`pane.openAgent:${paneId}`) || deps.inflight.has(`pane.openShell:${paneId}`);
 }
 
 /**
@@ -801,7 +813,7 @@ export async function closeWorkspace(deps: ActionDeps, workspaceId: string): Pro
   await deps.api(`/api/workspaces/${workspaceId}`, { method: 'DELETE' });
 }
 
-/** Os 18 `KeyAction` da spec §6, na ordem de `KEY_ACTIONS`. */
+/** Os `KeyAction`, na ordem de `KEY_ACTIONS`. */
 export function makeKeyHandlers(deps: ActionDeps): KeyHandlers {
   return {
     'workspace.new': () => deps.openWorkspaceDialog(),
@@ -824,7 +836,8 @@ export function makeKeyHandlers(deps: ActionDeps): KeyHandlers {
     'workspace.next': () => run(deps, 'workspace.next', () => stepWorkspace(deps, 1)),
     'notifications.jump': () => run(deps, 'notifications.jump', () => jumpToUnread(deps)),
     'notifications.panel': () => deps.dispatch({ type: 'toggleNotifications' }),
-    'agent.claude': () => run(deps, 'agent.claude', () => openClaude(deps)),
+    'agent.claude': () => run(deps, 'agent.claude', () => openAgent(deps, 'claude')),
+    'agent.antigravity': () => run(deps, 'agent.antigravity', () => openAgent(deps, 'antigravity')),
     'sidebar.toggle': () => deps.dispatch({ type: 'toggleSidebar' }),
     // Sem `run`/trava: abrir diálogo é estado local do App, não rota — a
     // segunda batida de `Ctrl+,` cai num `setState` idempotente.

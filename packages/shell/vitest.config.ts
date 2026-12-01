@@ -13,9 +13,15 @@ export default defineConfig({
      * suíte: leitura de dezenas de MB por teste, e um encerramento gracioso
      * competindo com ela. A pasta apontada NÃO existe — a varredura devolve
      * lista vazia sem tocar em disco, e nada é criado em `%TEMP%`.
+     *
+     * 0.22.0 — o mesmo vale pros transcripts e o `.db` do Antigravity
+     * (`~/.gemini/antigravity-cli`), que a varredura passou a ler.
      */
     env: {
       BRIDGE_CLAUDE_HOME: join(tmpdir(), 'bridge-sem-transcripts-do-teste'),
+      BRIDGE_ANTIGRAVITY_HOME: join(tmpdir(), 'bridge-sem-antigravity-home-teste'),
+      // Nunca o `agy` REAL da máquina: caminho que não existe = "não tem agy".
+      BRIDGE_ANTIGRAVITY_BIN: join(tmpdir(), 'bridge-sem-agy-teste', 'agy.exe'),
     },
   },
 });

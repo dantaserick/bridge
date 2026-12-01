@@ -3,8 +3,8 @@ import { DEFAULT_KEYBINDINGS } from '../src/index.js';
 import type { KeyAction } from '../src/index.js';
 
 /**
- * As 19 ações da spec §6 (as 16 da v1 + `pane.close` + `settings.open` +
- * `usage.open`),
+ * As 20 ações de teclado (as 16 da v1 + `pane.close` + `settings.open` +
+ * `usage.open` + `agent.antigravity`),
  * escritas à mão de propósito: se uma `KeyAction` nascer ou sumir sem que
  * este teste (e o default correspondente) mude, a lista abaixo denuncia. O
  * `satisfies` no
@@ -27,14 +27,15 @@ const ACTIONS: KeyAction[] = [
   'notifications.jump',
   'notifications.panel',
   'agent.claude',
+  'agent.antigravity',
   'sidebar.toggle',
   'settings.open',
   'usage.open',
 ];
 
 describe('DEFAULT_KEYBINDINGS', () => {
-  it('cobre exatamente as 19 ações da spec §6', () => {
-    expect(ACTIONS).toHaveLength(19);
+  it('cobre exatamente as 20 ações de teclado', () => {
+    expect(ACTIONS).toHaveLength(20);
     expect(Object.keys(DEFAULT_KEYBINDINGS).sort()).toEqual([...ACTIONS].sort());
   });
 
@@ -63,6 +64,9 @@ describe('DEFAULT_KEYBINDINGS', () => {
       'notifications.jump': 'Ctrl+Shift+U',
       'notifications.panel': 'Ctrl+Shift+I',
       'agent.claude': 'Ctrl+Shift+C',
+      // `Ctrl+Shift+Y` (o do plano) já era do `usage.open`; `A` de Antigravity
+      // estava livre no app, no xterm (que só desvia Ctrl+C/V) e no shell.
+      'agent.antigravity': 'Ctrl+Shift+A',
       'sidebar.toggle': 'Ctrl+Shift+S',
       'settings.open': 'Ctrl+,',
       'usage.open': 'Ctrl+Shift+Y',

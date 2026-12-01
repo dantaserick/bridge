@@ -64,6 +64,19 @@ export interface HostedTarget {
 export const HOSTED_BIN_ENV = 'BRIDGE_CLAUDE_BIN';
 
 /**
+ * O que o `claude.cmd` da sessão diz quando a `HOSTED_BIN_ENV` sumiu do
+ * ambiente (alguém deu `set BRIDGE_CLAUDE_BIN=` ou `Remove-Item
+ * Env:BRIDGE_CLAUDE_BIN` dentro do shell). Sem a guarda, o cmd.exe tentava
+ * executar `""` e respondia `"" não é reconhecido como um comando`, que não
+ * aponta nem pro Bridge nem pra saída.
+ *
+ * Vai CRU pro `echo` do lote: ASCII puro (codepage OEM, ver acima) e nenhum
+ * caractere que o cmd.exe leia como operador (`&|<>()^%`). Em inglês porque o
+ * .cmd não sabe o idioma da interface — e acento não atravessaria a codepage.
+ */
+export const HOSTED_BIN_MISSING = `Bridge: ${HOSTED_BIN_ENV} is not set in this shell. Open a new shell from Bridge to use claude here.`;
+
+/**
  * O marcador de ANINHAMENTO: o Claude Code define esta variável em tudo que ele
  * mesmo spawna (é por isso que o `shell.ts` a TIRA do env do PTY — `STRIPPED_ENV`
  * —, pra que um Claude lançado pelo Bridge não se ache filho do Claude que roda
@@ -197,10 +210,19 @@ export function hostedFiles(ctx: LaunchCtx, target: HostedTarget): Array<{ path:
   // substituído quando o BLOCO é lido, ou seja ANTES de o claude rodar — o
   // wrapper devolveria o código de saída anterior. `exit /b` sem argumento
   // preserva o ERRORLEVEL do último comando, que é exatamente o que se quer.
+  //
+  // As duas linhas do `if not defined` vêm ANTES de tudo porque os dois caminhos
+  // (normal e aninhado) dependem da variável: sem ela, avisa no stderr e sai
+  // com 1 (ver `HOSTED_BIN_MISSING`). Duas linhas pelo mesmo padrão das de
+  // baixo, com o `>&2` na FRENTE do `echo` pra não grudar um espaço no fim da
+  // mensagem. O shim POSIX não precisa da guarda: ele cita o alvo LITERAL (o
+  // Git Bash lê o arquivo em UTF-8) e nunca lê a variável.
   files.push({
     path: join(bin, 'claude.cmd'),
     content:
       '@echo off\r\n' +
+      `if not defined ${HOSTED_BIN_ENV} >&2 echo ${HOSTED_BIN_MISSING}\r\n` +
+      `if not defined ${HOSTED_BIN_ENV} exit /b 1\r\n` +
       `if defined ${CLAUDECODE_ENV} "%${HOSTED_BIN_ENV}%" %*\r\n` +
       `if defined ${CLAUDECODE_ENV} exit /b\r\n` +
       `"%${HOSTED_BIN_ENV}%" --settings "%~dp0..\\settings.json" %*\r\n`,

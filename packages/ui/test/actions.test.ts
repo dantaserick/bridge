@@ -227,6 +227,58 @@ const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0
 
 // ------------------------------------------------------------------ specs
 
+describe('agent.claude', () => {
+  it('painel com agente na fila do escalonador divide em vez de bater no 409', async () => {
+    const base = stateFrom(layoutWith(['pane-1']));
+    const launcher = {
+      enabled: true,
+      maxConcurrent: 1,
+      active: 1,
+      serverLimited: 0,
+      spacingMs: 0,
+      pending: [
+        { id: 'lnch_1', paneId: 'pane-1', workspaceId: 'ws-1', agent: 'claude' as const, requestedAt: 0, position: 1 },
+      ],
+    };
+    const ctx = makeCtx({ ...base, launcher }, (path) =>
+      path.includes('/split') ? { id: 'pane-2', tabId: 'tab-1', cwd: 'C:\\projetos\\x' } : {},
+    );
+    makeKeyHandlers(ctx.deps)['agent.claude']?.();
+    await tick();
+    await tick();
+    expect(ctx.calls[0]?.path).toBe('/api/panes/pane-1/split');
+    expect(ctx.actions).toContainEqual({ type: 'focusPane', paneId: 'pane-2' });
+  });
+});
+
+/**
+ * O `Ctrl+Shift+A` é o `agent.claude` com outro agente — mesma
+ * regra R1 (painel ocupado divide antes), só o `agent` do corpo muda.
+ */
+describe('agent.antigravity', () => {
+  it('painel vazio: sobe o Antigravity nele', async () => {
+    const ctx = makeCtx(stateFrom(layoutWith(['pane-1'])), (path, method) =>
+      path === '/api/sessions' && method === 'POST' ? session({ id: 'sess-2', kind: 'agent', agent: 'antigravity' }) : {},
+    );
+    makeKeyHandlers(ctx.deps)['agent.antigravity']?.();
+    await tick();
+    expect(ctx.calls[0]?.path).toBe('/api/sessions');
+    expect(ctx.calls[0]?.body).toEqual({ paneId: 'pane-1', kind: 'agent', agent: 'antigravity' });
+  });
+
+  it('painel com sessão viva: divide antes e cria o Antigravity no painel novo', async () => {
+    const ctx = makeCtx(stateFrom(layoutWith(['pane-1']), [session({ state: 'running' })]), (path, method) => {
+      if (path.includes('/split')) return { id: 'pane-2', tabId: 'tab-1', cwd: 'C:\\projetos\\x' };
+      if (path === '/api/sessions' && method === 'POST') return session({ id: 'sess-2', paneId: 'pane-2', kind: 'agent', agent: 'antigravity' });
+      return {};
+    });
+    makeKeyHandlers(ctx.deps)['agent.antigravity']?.();
+    await tick();
+    expect(ctx.calls[0]?.path).toBe('/api/panes/pane-1/split');
+    expect(ctx.calls[1]?.body).toEqual({ paneId: 'pane-2', kind: 'agent', agent: 'antigravity' });
+  });
+});
+
 describe('pane.splitV', () => {
   it('divide o painel focado e foca o painel novo', async () => {
     const ctx = makeCtx(stateFrom(layoutWith(['pane-1']), [session()]), (path) =>
@@ -397,6 +449,22 @@ describe('menu do workspace: "Novo Claude Code" / "Novo terminal"', () => {
     // aparecer na tela, então o workspace vira o ativo e a aba também.
     expect(ctx.actions).toContainEqual({ type: 'activateWorkspace', id: 'ws-2' });
     expect(ctx.actions).toContainEqual({ type: 'activateTab', workspaceId: 'ws-2', tabId: 'tab-n' });
+  });
+
+  it('"Novo Antigravity" sobe um agy na aba nova', async () => {
+    const ctx = makeCtx(stateFrom(layoutWith(['pane-1'])), (path, method) => {
+      if (path === '/api/workspaces/ws-1/tabs') return { tab: tab('tab-n', 'ws-1', 1), pane: pane('pane-n', 'tab-n') };
+      if (path === '/api/sessions' && method === 'POST') {
+        return session({ id: 'sess-n', paneId: 'pane-n', kind: 'agent', agent: 'antigravity' });
+      }
+      return {};
+    });
+    await newTabWithSession(ctx.deps, 'ws-1', 'agent', 'antigravity');
+    expect(ctx.calls[1]).toMatchObject({
+      method: 'POST',
+      path: '/api/sessions',
+      body: { paneId: 'pane-n', kind: 'agent', agent: 'antigravity' },
+    });
   });
 
   it('"Novo terminal" sobe um shell na aba nova', async () => {
@@ -635,7 +703,7 @@ describe('pane.close (Ctrl+Shift+X, ✕ do cabeçalho e botão do painel vazio)'
 
   it('com sessão nascendo no painel, recusa em vez de fechar', async () => {
     const ctx = makeCtx(stateFrom(layoutWith(['pane-1', 'pane-2'])));
-    ctx.deps.inflight.add('pane.openClaude:pane-1');
+    ctx.deps.inflight.add('pane.openAgent:pane-1');
 
     void closePane(ctx.deps, 'pane-1');
     await tick();
@@ -1111,9 +1179,9 @@ describe('ações sem rota', () => {
     expect(ctx.actions).toEqual([]);
   });
 
-  it('cobre as 19 ações da spec', () => {
+  it('cobre as 20 ações de teclado', () => {
     const ctx = makeCtx(emptyUiState());
-    expect(Object.keys(makeKeyHandlers(ctx.deps))).toHaveLength(19);
+    expect(Object.keys(makeKeyHandlers(ctx.deps))).toHaveLength(20);
   });
 });
 

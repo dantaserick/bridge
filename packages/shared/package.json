@@ -1,6 +1,6 @@
 {
   "name": "@bridge/shared",
-  "version": "0.18.2",
+  "version": "0.22.2",
   "private": true,
   "license": "FSL-1.1-MIT",
   "type": "module",

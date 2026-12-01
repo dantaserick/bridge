@@ -77,6 +77,7 @@ describe('menuItems', () => {
   it('tarefa: diff, mesclar, remover, definir base, explorer e fechar', () => {
     expect(labels(menuItems(workspace(), PT))).toEqual([
       'Novo Claude Code',
+      'Novo Antigravity',
       'Novo terminal',
       'Ver diff',
       'Mesclar no base',
@@ -94,6 +95,7 @@ describe('menuItems', () => {
   it('workspace comum não tem entrada de git nenhuma', () => {
     expect(labels(menuItems(workspace({ worktree: undefined, branch: 'main' }), PT))).toEqual([
       'Novo Claude Code',
+      'Novo Antigravity',
       'Novo terminal',
       'Permitir acesso fora do repositório',
       'Abrir no Explorer',

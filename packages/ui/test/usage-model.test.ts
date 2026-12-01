@@ -2,7 +2,7 @@
  * O miolo puro do painel "Uso" (ADR-012). Ambiente `node`: nada aqui monta
  * componente — o que se cobra é o que a tela escreve, decidido sem DOM.
  */
-import type { Session, UsageByModel, UsageByProject, UsageDay, UsageReport, UsageTotals } from '@bridge/shared';
+import type { Session, UsageByModel, UsageLimitWindow, UsageByProject, UsageDay, UsageReport, UsageTotals } from '@bridge/shared';
 import { describe, expect, it } from 'vitest';
 import {
   barPercent,
@@ -57,6 +57,12 @@ import {
   shiftPeriod,
   switchRange,
   usageQuery,
+  agyModelGroup,
+  limitGroups,
+  limitsFor,
+  panelAgent,
+  showAgentToggle,
+  sidebarAgyWindows,
 } from '../src/usageModel.js';
 
 
@@ -118,6 +124,8 @@ function report(over: Partial<UsageReport> = {}): UsageReport {
     limits: [],
     pricingWarnings: [],
     pricingAsOf: '2026-08-01',
+    agent: 'claude',
+    agentHome: 'D:\\fixture\\claude',
     claudeHome: 'D:\\fixture\\claude',
     scannedFiles: 12,
     ...over,
@@ -1095,5 +1103,146 @@ describe('usageLimitBadge', () => {
 
   it('lista vazia (conta de chave de API) não desenha nada', () => {
     expect(usageLimitBadge([], PT, now)).toBeUndefined();
+  });
+});
+
+// ------------------------------------------------- Antigravity (0.22.0)
+
+describe('Antigravity — limites, grupos e seletor', () => {
+  const now = Date.UTC(2026, 9, 22, 12, 0, 0);
+  const reset = (min: number): number => (now + min * 60_000) / 1000;
+  /** A forma que o core entrega (`agyLimits.ts`), na ordem do `/usage`. */
+  const claude: UsageLimitWindow[] = [
+    { window: 'five_hour', label: '5h', usedPct: 30, resetsAt: reset(90), seenAt: now },
+    { window: 'seven_day', label: 'semana', usedPct: 10, resetsAt: reset(3000), seenAt: now },
+  ];
+  const agy: UsageLimitWindow[] = [
+    { window: 'agy:gemini-5h', label: '5h', usedPct: 20, resetsAt: reset(60), seenAt: now, agent: 'antigravity', group: 'Gemini Models' },
+    { window: 'agy:gemini-weekly', label: 'semana', usedPct: 5, resetsAt: reset(5000), seenAt: now, agent: 'antigravity', group: 'Gemini Models' },
+    { window: 'agy:3p-weekly', label: 'semana', usedPct: 70, resetsAt: reset(5000), seenAt: now, agent: 'antigravity', group: 'Claude and GPT models' },
+    { window: 'agy:3p-5h', label: '5h', usedPct: 40, resetsAt: reset(60), seenAt: now, agent: 'antigravity', group: 'Claude and GPT models' },
+    { window: 'agy:gemini-argon-wtu-weekly', label: 'semana', usedPct: 12, resetsAt: reset(5000), seenAt: now, agent: 'antigravity', group: 'Gemini 4 Argon' },
+  ];
+  const all = [...claude, ...agy];
+
+  it('agyModelGroup: os 13 nomes do `agy models` caem no grupo certo', () => {
+    for (const e of ['Low', 'Medium', 'High']) {
+      expect(agyModelGroup(`Gemini 4 Argon (${e})`)).toBe('Gemini 4 Argon');
+      expect(agyModelGroup(`Gemini 3.8 Flash (${e})`)).toBe('Gemini Models');
+      expect(agyModelGroup(`Claude Opus 5.5 (${e})`)).toBe('Claude and GPT models');
+      expect(agyModelGroup(`Claude Sonnet 5.5 (${e})`)).toBe('Claude and GPT models');
+    }
+    expect(agyModelGroup('GPT-OSS 120B (Medium)')).toBe('Claude and GPT models');
+    expect(agyModelGroup('Gemini 3 Pro')).toBe('Gemini Models');
+    expect(agyModelGroup('Llama 9')).toBeUndefined();
+  });
+
+  it('limitsFor separa pelo dono da janela, inclusive sem `agent` (banco antigo)', () => {
+    expect(limitsFor(all, 'claude').map((w) => w.window)).toEqual(['five_hour', 'seven_day']);
+    expect(limitsFor(all, 'antigravity')).toHaveLength(5);
+    const { agent: _sem, ...semAgent } = agy[0]!;
+    expect(limitsFor([semAgent], 'antigravity')).toHaveLength(1);
+  });
+
+  it('limitGroups: ordem de chegada dos grupos, 5 h antes da semana', () => {
+    const groups = limitGroups(limitsFor(all, 'antigravity'));
+    expect(groups.map((g) => g.group)).toEqual(['Gemini Models', 'Claude and GPT models', 'Gemini 4 Argon']);
+    expect(groups[1]!.windows.map((w) => w.window)).toEqual(['agy:3p-5h', 'agy:3p-weekly']);
+    expect(limitGroups(limitsFor(claude, 'antigravity'))).toEqual([]);
+  });
+
+  it('sidebarAgyWindows: grupo do modelo ativo, senão o de maior uso', () => {
+    expect(sidebarAgyWindows(all, 'Gemini 3 Pro', now).map((w) => w.window)).toEqual(['agy:gemini-5h', 'agy:gemini-weekly']);
+    expect(sidebarAgyWindows(all, 'Gemini 4 Argon (Medium)', now).map((w) => w.window)).toEqual(['agy:gemini-argon-wtu-weekly']);
+    expect(sidebarAgyWindows(all, 'Claude Opus 5.5 (High)', now).map((w) => w.window)).toEqual(['agy:3p-5h', 'agy:3p-weekly']);
+    expect(sidebarAgyWindows(all, undefined, now).map((w) => w.window)).toEqual(['agy:3p-5h', 'agy:3p-weekly']);
+    // Modelo de grupo que o `/usage` não trouxe: cai no de maior uso.
+    expect(sidebarAgyWindows(all, 'Llama 9', now).map((w) => w.window)).toEqual(['agy:3p-5h', 'agy:3p-weekly']);
+    expect(sidebarAgyWindows(claude, 'Gemini 3 Pro', now)).toEqual([]);
+  });
+
+  // A foto velha do `agy` (sem sessão viva, sem refresh) é o
+  // caso comum: o grupo cujo reset já passou está em 0 %, não no pico antigo.
+  it('sidebarAgyWindows escolhe o grupo de maior uso DEPOIS do settleLimits', () => {
+    // Duas horas depois: as janelas com reset em 60 min (as duas do 3p, que
+    // eram o pico de 70 %, e o 5 h do Gemini) zeraram; sobra o Argon com 12 %.
+    const depois = now + 2 * 3600_000;
+    const velho = agy.map((w) => (w.window === 'agy:3p-weekly' ? { ...w, resetsAt: reset(60) } : w));
+    const escolhidas = sidebarAgyWindows([...claude, ...velho], undefined, depois);
+    expect(escolhidas.map((w) => w.window)).toEqual(['agy:gemini-argon-wtu-weekly']);
+    expect(escolhidas[0]!.usedPct).toBe(12);
+    expect(sidebarAgyWindows([...claude, ...velho], undefined, now).map((w) => w.window)).toEqual(['agy:3p-5h', 'agy:3p-weekly']);
+  });
+
+  it('usageQuery só acrescenta `agent=` fora do Claude', () => {
+    expect(usageQuery({ range: 'month' }, 'claude')).toBe('range=month');
+    expect(usageQuery({ range: 'month' })).toBe('range=month');
+    expect(usageQuery({ range: 'day', anchor: '2026-10-01' }, 'antigravity')).toBe('range=day&anchor=2026-10-01&agent=antigravity');
+  });
+
+  // Sem o seletor, o painel não pode ficar no Antigravity.
+  it('panelAgent: sem o seletor o painel volta para o Claude; com ele, fica onde está', () => {
+    expect(panelAgent('antigravity', false)).toBe('claude');
+    expect(panelAgent('antigravity', true)).toBe('antigravity');
+    expect(panelAgent('claude', false)).toBe('claude');
+  });
+
+  it('showAgentToggle: `agy` disponível ou alguma janela do Antigravity', () => {
+    const off = [{ id: 'claude', available: { ok: true } }, { id: 'antigravity', available: { ok: false } }];
+    const on = [{ id: 'antigravity', available: { ok: true } }];
+    expect(showAgentToggle(off, claude)).toBe(false);
+    expect(showAgentToggle(undefined, claude)).toBe(false);
+    expect(showAgentToggle(on, claude)).toBe(true);
+    expect(showAgentToggle(off, all)).toBe(true);
+  });
+
+  it('nenhum rótulo de cartão ou linha mostra a chave crua `agy:`', () => {
+    const textos = [...limitCards(agy, PT, now).map((c) => c.label), ...limitRows(agy, PT, now).flatMap((r) => [r.label, r.title])];
+    expect(textos.some((t) => t.includes('agy:'))).toBe(false);
+    expect(limitCards(agy, PT, now)[0]).toMatchObject({ label: 'Limite de 5 horas', raw: false });
+    expect(limitRows(agy, PT, now)[1]!.label).toBe('sem');
+    expect(windowLabel('agy:algo-novo', PT)).toEqual({ label: 'algo-novo', raw: true });
+    expect(stripWindowLabel('agy:3p-5h', PT)).toBe('5h');
+  });
+
+  it('o selo de limite atingido cita o grupo na janela do `agy`', () => {
+    const badge = usageLimitBadge([{ ...agy[3]!, usedPct: 100 }], PT, now);
+    expect(badge?.text).toBe('limite de uso atingido (Claude and GPT models) · reseta em 1h');
+    expect(badge?.title).toContain('Claude and GPT models');
+    const semReset = usageLimitBadge([{ window: 'agy:3p-5h', usedPct: 100, group: 'Claude and GPT models' }], PT, now);
+    expect(semReset?.text).toBe('limite de uso atingido (Claude and GPT models 5h)');
+  });
+
+  it('estado vazio do Antigravity aponta pro `brain` do agentHome', () => {
+    const r = report({ agent: 'antigravity', agentHome: 'D:\\fixture\\gemini\\antigravity', scannedFiles: 0 });
+    expect(isEmpty(r)).toBe(true);
+    const state = emptyState(r, PT);
+    expect(state.home).toBe('D:\\fixture\\gemini\\antigravity\\brain');
+    expect(state.title).toBe('Nenhum consumo do Antigravity encontrado em D:\\fixture\\gemini\\antigravity\\brain.');
+    expect(state.homeInTitle).toBe(true);
+  });
+
+  it('tabela por modelo do Antigravity: custo "—", coluna de cota com a barra do grupo', () => {
+    const r = report({
+      agent: 'antigravity',
+      totals: totals({ tokens: 900, messages: 3, cost: null }),
+      byModel: [
+        model('Gemini 4 Argon (Medium)', { tokens: 500, cost: null, unpriced: true }),
+        model('Claude Opus 5.5 (High)', { tokens: 300, cost: null, unpriced: true }),
+        model('Llama 9', { tokens: 100, cost: null, unpriced: true }),
+      ],
+      limits: all,
+    });
+    const table = modelTable(r, PT, all, now);
+    expect(table.rows.map((row) => row.name)).toEqual(['Gemini 4 Argon (Medium)', 'Claude Opus 5.5 (High)', 'Llama 9']);
+    expect(table.rows.every((row) => row.cost === '—' && !row.unpriced)).toBe(true);
+    expect(table.total.cost).toBe('—');
+    expect(table.rows[0]!.quota).toMatchObject({ group: 'Gemini 4 Argon', pct: '12%' });
+    expect(table.rows[1]!.quota).toMatchObject({ group: 'Claude and GPT models', pct: '40%', fill: 40 });
+    expect(table.rows[2]!.quota).toBeUndefined();
+    expect(unpricedModels(r, PT)).toEqual([]);
+    expect(totalCards(r, { showCost: true }, PT).find((c) => c.id === 'cost')?.value).toBe('—');
+    // O Claude continua sem a coluna.
+    expect(modelTable(report({ byModel: [model('claude-opus-5')] }), PT).rows[0]!.quota).toBeUndefined();
   });
 });

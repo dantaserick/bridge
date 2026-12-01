@@ -65,7 +65,7 @@ function fakeCtx(lang: 'pt-BR' | 'en'): Ctx {
     del: async () => ({}) as unknown,
     port: 7317,
   } as unknown as Client;
-  return { client, env: {}, lang, showCost: true };
+  return { client, env: {}, lang, showCost: true, json: false };
 }
 
 const relatorio: UsageReport = {
@@ -96,6 +96,8 @@ const relatorio: UsageReport = {
   limits: [{ window: 'five_hour', label: '5h', usedPct: 23, resetsAt: undefined, seenAt: 1 }],
   pricingWarnings: [],
   pricingAsOf: '2026-09-01',
+  agent: 'claude',
+  agentHome: 'C:\\Users\\x\\.claude',
   claudeHome: 'C:\\Users\\x\\.claude',
   scannedFiles: 3,
   scanning: null,
@@ -189,12 +191,12 @@ describe('resolução de idioma da CLI', () => {
       port: 7317,
     } as unknown as Client;
 
-    const comCusto = await cmdUsage({ client, env: {}, lang: 'en', showCost: true }, {});
+    const comCusto = await cmdUsage({ client, env: {}, lang: 'en', showCost: true, json: false }, {});
     expect(rotas).toEqual(['/api/usage?range=day']);
     expect(comCusto.human).toContain('US$');
 
     rotas.length = 0;
-    const semCusto = await cmdUsage({ client, env: {}, lang: 'en', showCost: false }, {});
+    const semCusto = await cmdUsage({ client, env: {}, lang: 'en', showCost: false, json: false }, {});
     expect(rotas).toEqual(['/api/usage?range=day']);
     expect(semCusto.human).not.toContain('US$');
   });

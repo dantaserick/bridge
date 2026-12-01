@@ -88,6 +88,8 @@ export const ptBR = {
   'core.erro.semAgente': 'agente não especificado',
   'core.erro.agenteDesconhecido': 'agente desconhecido: {agente}',
   'core.erro.agenteIndisponivel': 'Agente indisponível',
+  'core.erro.agyNotInstalled': 'o Antigravity (agy) não está instalado',
+  'core.erro.invalidAgent': 'agente inválido: {agente}',
   'core.erro.cwdInexistente': 'pasta inexistente: {cwd}',
   'core.erro.cwdInvalido': 'cwd inválido ou inexistente',
   'core.erro.informeCwd': 'informe cwd',
@@ -119,6 +121,14 @@ export const ptBR = {
   'core.erro.invalido': 'inválido',
   'core.erro.informeAmbienteOuCrossAccess': 'informe environment e/ou crossAccess',
   'core.erro.comandoInicialInvalido': 'comando com caractere de controle ou separador de shell',
+  /**
+   * As três recusas do roteiro de prompts. As duas
+   * primeiras são resposta da API; a terceira é mensagem de ISSUE do zod (o
+   * `refine` guarda a chave, e a borda traduz na hora da resposta).
+   */
+  'core.erro.roteiroEmCurso': 'já há um roteiro em curso nesta sessão',
+  'core.erro.roteiroNaoAgente': 'esta sessão não tem agente pra receber um roteiro',
+  'core.erro.roteiroPrompt': 'prompt não pode ter quebra de linha',
   'core.erro.recap.semResume': 'esta sessão não pediu pra retomar conversa nenhuma',
   'core.erro.recap.semTranscript': 'o transcript da conversa anterior não está mais no disco',
   'core.erro.recap.vazio': 'não sobrou texto aproveitável no transcript da conversa anterior',
@@ -184,6 +194,7 @@ export const ptBR = {
   'core.notificacao.permissao': 'Permissão: {detalhe}',
   'core.notificacao.permissaoSolicitada': 'Permissão solicitada',
   'core.notificacao.loopStop': 'Travou em loop de Stop',
+  'core.notificacao.parouSemTerminar': 'Parou sem terminar o turno',
 
   // --------------------------------------- CORE — `detail` da linha da sessão
   'core.sessao.detalhe.pensando': 'pensando…',
@@ -277,7 +288,7 @@ export const ptBR = {
   'sidebar.filtros.rotulo': '⚠ filtros',
   'sidebar.filtros.titulo':
     'Este repositório declara filtros git (clean/smudge). Enquanto você não confiar neles, o Bridge não roda git que toque no conteúdo — por isso não há +N ~M. Use o menu "⋯" do workspace.',
-  'sidebar.hospedada.titulo': 'Claude Code aberto dentro deste shell',
+  'sidebar.hospedada.titulo': '{agente} aberto dentro deste shell',
   /** O `detail` da hospedeira ociosa (spec §5) — a palavra que separa o Claude que você digitou do que o Bridge subiu. */
   'sidebar.hospedada.detalhe': 'no shell',
   'sidebar.sessao.agente': 'agente',
@@ -345,7 +356,6 @@ export const ptBR = {
   'sidebar.menu.alternarSidebar': 'Alternar sidebar',
   'sidebar.menu.uso': 'Uso…',
   'sidebar.menu.configuracoes': 'Configurações…',
-  // O mesmo liga/desliga do `Ctrl+Shift+R`: o rótulo alterna pelo estado.
   'sidebar.notificacoes.titulo': 'Notificações (Ctrl+Shift+I)',
   'sidebar.notificacoes.rotulo': '{n} notificações não lidas',
   /** O sino fica sempre na tela: este é o rótulo dele quando não há nada. */
@@ -389,6 +399,8 @@ export const ptBR = {
   'menu.escopo.permitir.titulo': 'as sessões deste workspace passam a poder ler e escrever em qualquer lugar',
   'menu.novoClaude': 'Novo Claude Code',
   'menu.novoClaude.titulo': 'abre uma aba nova neste workspace com um Claude Code',
+  'menu.novoAntigravity': 'Novo Antigravity',
+  'menu.novoAntigravity.titulo': 'abre uma aba nova neste workspace com um Antigravity',
   'menu.novoTerminal': 'Novo terminal',
   'menu.novoTerminal.titulo': 'abre uma aba nova neste workspace com um shell',
   'menu.explorer': 'Abrir no Explorer',
@@ -407,14 +419,18 @@ export const ptBR = {
   'tabs.fechar': 'Fechar {titulo}',
   'tabs.nova': 'Nova aba',
   'tabs.nova.titulo': 'Nova aba (Ctrl+Shift+T)',
-
   // --------------------------------------------------- UI — painel (o vazio)
   'pane.vazio.shell': 'Abrir shell',
   'pane.vazio.shell.titulo': 'Abrir um shell neste painel (Enter)',
   'pane.vazio.claude': 'Abrir Claude Code',
   'pane.vazio.claude.titulo': 'Subir o Claude Code neste painel (Ctrl+Shift+C)',
+  'pane.vazio.antigravity': 'Abrir Antigravity',
+  'pane.vazio.antigravity.titulo': 'Subir o Antigravity neste painel (Ctrl+Shift+A)',
   'pane.vazio.fechar': 'Fechar painel',
   'pane.vazio.fechar.titulo': 'Fechar este painel (Ctrl+Shift+X)',
+  // Painel com agente ENFILEIRADO (202): o core recusa qualquer sessão nele.
+  'pane.vazio.fila': 'na fila do escalonador (posição {n})',
+  'pane.vazio.fila.titulo': 'Este painel já tem um agente na fila: ele sobe sozinho quando chegar a vez. "Lançar agora", na sidebar, fura a fila; fechar o painel cancela o pedido.',
 
   // ------------------------------------- UI — status, confirmação e perguntas
   'actions.semPainel.dividir': 'Nenhum painel pra dividir',
@@ -614,6 +630,7 @@ export const ptBR = {
   'settings.atalhos.acao.notificacoesPular': 'Pular pra não lida',
   'settings.atalhos.acao.notificacoesPainel': 'Painel de notificações',
   'settings.atalhos.acao.agenteClaude': 'Claude Code no painel',
+  'settings.atalhos.acao.antigravity': 'Antigravity no painel',
   'settings.atalhos.acao.sidebarAlternar': 'Alternar sidebar',
   'settings.atalhos.acao.configuracoesAbrir': 'Abrir configurações',
   'settings.atalhos.acao.usoAbrir': 'Abrir o painel de uso',
@@ -634,9 +651,14 @@ export const ptBR = {
     'Minimizado, o Bridge sobe com o core e as sessões já de pé, mas sem janela: ela aparece no clique do ícone da bandeja, no menu',
   'settings.sistema.nota.parte2': 'ou no clique de uma notificação.',
   'settings.sistema.mostrar': 'Mostrar',
+  'settings.sistema.versao': 'Bridge {versao}',
 
   // ------------------------------------------------ UI — painel "Uso" e limites
   'uso.semPreco': 'sem preço',
+  'uso.agente.claude': 'Claude',
+  'uso.agente.antigravity': 'Antigravity',
+  'uso.agy.semLimites': 'Sem dados de limite do Antigravity ainda.',
+  'uso.agy.vazio': 'Nenhum consumo do Antigravity encontrado em {home}.',
   'uso.janela.cincoHoras': 'Limite de 5 horas',
   'uso.janela.semana': 'Limite da semana',
   'uso.janela.curta.cincoHoras': '5h',
@@ -697,6 +719,7 @@ export const ptBR = {
   'uso.rescan.pronto': 'Pronto: {arquivos} arquivos, {mensagens} mensagens, {dias} com consumo.',
   'uso.limite.atingido': 'limite de uso atingido · {reset}',
   'uso.limite.atingidoSemReset': 'limite de uso atingido ({janela})',
+  'uso.limite.atingidoGrupo': 'limite de uso atingido ({grupo}) · {reset}',
   'uso.limite.titulo': '{janela}: {pct}% da sua cota. Este é o SEU limite de uso — ele reseta.',
   'uso.semLimites.rotulo': 'Sem limites de 5h e da semana',
   'uso.semLimites.nota':
@@ -747,6 +770,7 @@ export const ptBR = {
   'uso.painel.reler': 'Reler transcrições',
   'uso.painel.lendoDe': 'Lendo de {home}.',
   'uso.painel.intervalo': 'Intervalo',
+  'uso.painel.agente': 'Agente',
   'uso.painel.grafico.dica': 'últimos 30 dias · barra azul = intervalo selecionado',
   'uso.painel.grafico.dicaJanela': '{de} a {ate} · barra azul = intervalo selecionado',
   'uso.painel.periodo.navegacao': 'Navegar entre períodos',
@@ -767,6 +791,7 @@ export const ptBR = {
   'uso.painel.tabela.tokens': 'Tokens',
   'uso.painel.tabela.tokens.titulo': 'entrada + saída + cache',
   'uso.painel.tabela.custo': 'Custo',
+  'uso.painel.tabela.grupo': 'Cota',
   'uso.painel.tabela.total': 'Total',
   /** O caminho de navegação que o rodapé e o aviso citam — escrito num lugar só. */
   'uso.painel.configuracoesUso': 'Configurações → Uso',
@@ -798,35 +823,35 @@ export const ptBR = {
   'pane.fechar.nascendo': 'Uma sessão está nascendo neste painel — espere ela aparecer',
   /** A faixa de saída: cada frase vem DEPOIS do seu `<kbd>` (ver as notas em partes). */
   'pane.saida.enter': 'reabre um shell',
-  'pane.saida.claude': 'Claude de novo',
+  'pane.saida.agente': '{agente} de novo',
 
   // ------------------------------------------------ UI — reabrir com contexto
   // Dor verificada #3. O RESUMO em si vem do core (`POST /api/sessions/:id/
   // recap`), já traduzido — a UI não o retraduz; o que está aqui é o que a UI
   // escreve EM VOLTA dele.
-  'recap.faixa': 'A conversa anterior não foi retomada (o Claude abriu uma sessão nova).',
+  'recap.faixa': 'A conversa anterior não foi retomada (o {agente} abriu uma sessão nova).',
   'recap.reabrir': 'Reabrir com contexto',
-  'recap.reabrir.titulo': 'Monta um resumo automático do transcript anterior e escreve no prompt do Claude Code',
+  'recap.reabrir.titulo': 'Monta um resumo automático do transcript anterior e escreve no prompt do {agente}',
   'recap.ignorar': 'Ignorar',
   'recap.ignorar.titulo': 'Some com este aviso; nada é escrito no terminal',
   /** UMA LINHA, sem `\n`: o texto vai pro PTY sem bracketed paste (ver `recap.ts`). */
   'recap.prompt.prefixo': 'Contexto da sessão anterior (resumo automático do Bridge): ',
   'recap.prompt.sufixo': ' — Continue de onde parou.',
   'recap.erro': 'Não deu pra montar o resumo da conversa anterior: {detalhe}',
-  'recap.enviado': 'Resumo da conversa anterior enviado ao Claude Code ({n} caracteres).',
+  'recap.enviado': 'Resumo da conversa anterior enviado ao {agente} ({n} caracteres).',
 
   // ------------------------------------------------------- UI — restauração
   // As três `restore.faixa.*` de texto são a linha do painel restaurado
   // (`.pane-restore-strip`). Até 13/09/2026 eram escritas no xterm, e o
   // `ESC[2J` do ConPTY as apagava.
-  'restore.faixa.dica': 'sessão anterior era Claude Code · Ctrl+Shift+C pra subir de novo',
-  'restore.faixa.retomando': 'retomando a sessão anterior do Claude Code',
-  'restore.faixa.retomandoId': 'retomando a sessão anterior do Claude Code · {id}',
+  'restore.faixa.dica': 'sessão anterior era {agente} · {atalho} pra subir de novo',
+  'restore.faixa.retomando': 'retomando a sessão anterior do {agente}',
+  'restore.faixa.retomandoId': 'retomando a sessão anterior do {agente} · {id}',
   'restore.faixa.dispensar': 'Dispensar aviso',
   'restore.faixa.dispensar.titulo': 'Some com este aviso; o terminal não muda',
   'restore.erro.umPainel': 'Não consegui reabrir o shell em um painel',
   'restore.erro.variosPaineis': 'Não consegui reabrir {n} painéis',
-  'restore.erro.resume': 'Não deu pra retomar o Claude Code: {detalhe}',
+  'restore.erro.resume': 'Não deu pra retomar o {agente}: {detalhe}',
 
   // ------------------------------------------------------------ UI — diálogos
   'dialog.cancelar': 'Cancelar',
@@ -865,12 +890,16 @@ export const ptBR = {
   'dialog.task.branch': 'branch: {branch}',
   'dialog.task.branch.vazio': 'branch: —',
   'dialog.task.nomeInvalido': 'nome inválido: sobra vazio depois de normalizar',
-  'dialog.task.subirClaude': 'Subir Claude Code no primeiro painel',
+  'dialog.task.subirClaude': 'Subir um agente no primeiro painel',
   'dialog.task.criar': 'Criar tarefa',
   'dialog.task.erro.existe': 'Já existe uma tarefa com esse nome',
   'dialog.task.erro.naoERepo': 'A pasta escolhida não é um repositório git',
   'dialog.task.detect.naoERepo': 'não é um repositório git',
   'dialog.task.aviso.claudeNaoSubiu': 'Tarefa criada, mas o Claude não subiu — abra com Ctrl+Shift+C',
+  'dialog.task.aviso.antigravityNaoSubiu': 'Tarefa criada, mas o Antigravity não subiu — abra com Ctrl+Shift+A',
+  'dialog.task.agente': 'Agente',
+  'dialog.task.agente.claude': 'Claude Code',
+  'dialog.task.agente.antigravity': 'Antigravity',
 
   // ------------------------------------------------- UI — painel de avisos
   'notifications.titulo': 'Notificações',
@@ -919,11 +948,18 @@ export const ptBR = {
   'cli.erro.semCore': 'Bridge não está aberto (instance.json não encontrado ou core morto)',
   'cli.erro.flagDesconhecida': 'flag desconhecida: --{flag}',
   'cli.erro.comandoDesconhecido':
-    'comando desconhecido: {comando} — use notify, list, focus, new, task, resume, send, status, usage ou watch',
+    'comando desconhecido: {comando} — use notify, list, focus, new, task, resume, send, ask, status, usage ou watch',
   'cli.erro.comandoNenhum': '(nenhum)',
   'cli.uso.notify': 'uso: bridge notify "texto" [--session <id>] (ou -- "--texto")',
   'cli.uso.focus': 'uso: bridge focus <sessionId|workspace>',
   'cli.uso.send': 'uso: bridge send <sessionId> "texto" (ou -- "--texto")',
+  'cli.uso.ask':
+    'uso: bridge ask [--agent claude|antigravity|agy] [--session <id>] [--new] [--workspace <nome|id>] [--split v|h] [<sessionId>] "pedido" (ou -- "--pedido")',
+  'cli.ask.semPrompt': 'bridge ask precisa de um prompt',
+  'cli.ask.agenteInvalido': 'agente inválido: {valor} — use claude, antigravity ou agy',
+  'cli.ask.semResposta': 'o agente terminou sem texto de resposta (sessão {sessionId})',
+  'cli.ask.abortado': 'roteiro abortado ({motivo}) depois de {passos} passos',
+  'cli.ask.cabecalho': '[{sessionId} · {agent}]\n{texto}',
   'cli.uso.task': 'uso: bridge task <new|merge|rm> ...',
   'cli.uso.taskNew': 'uso: bridge task new <repo> <nome> [--base <branch>] [--no-agent]',
   'cli.uso.taskMerge': 'uso: bridge task merge <workspace> [--no-ff]',
@@ -964,7 +1000,6 @@ export const ptBR = {
   'cli.resume.outroPainel': '{erro} — passe outro painel: bridge resume <paneId>',
 
   'cli.send.enviado': 'Enviado.',
-
 
   'cli.status.ativo': 'Bridge ativo — porta {porta}, {sessoes} sessão(ões), versão {versao}.',
 
@@ -1046,12 +1081,13 @@ Uso: bridge <comando> [argumentos] [--json]
   bridge notify "texto" [--session <id>]     avisa o dono a partir da sessão atual
   bridge list                                sessões: id, workspace, estado, detail, idade
   bridge focus <sessionId|workspace>         traz a janela e foca a sessão
-  bridge new [--agent claude] [--cwd <pasta>] [--workspace <id>] [--split v|h] [--env <ambiente>]
-  bridge task new <repo> <nome> [--base <branch>] [--no-agent]
+  bridge new [--agent claude|antigravity|agy] [--cwd <pasta>] [--workspace <id>] [--split v|h] [--env <ambiente>]
+  bridge task new <repo> <nome> [--base <branch>] [--no-agent] [--agent claude|antigravity|agy]
   bridge task merge <workspace> [--no-ff]    default ff-only
   bridge task rm <workspace>
   bridge resume [paneId]                     retoma a conversa do agente no painel
   bridge send <sessionId> "texto"            escreve no stdin da sessão (a CLI põe o \\r)
+  bridge ask [--agent claude|antigravity|agy] "prompt"   pergunta ao agente e imprime a resposta
   bridge status                              core vivo? porta, versão, sessões
   bridge usage [--range dia|semana|mes|ano] [--anchor AAAA-MM-DD]
                                              consumo, custo estimado e limites

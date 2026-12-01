@@ -448,9 +448,19 @@ export class Layout {
    * Devolve `true` quando gravou — é o que diz ao core se vale emitir o
    * `layout.changed` que faz a UI reler o estado.
    */
-  setPaneAgentSession(paneId: string, agentSessionId: string): boolean {
+  setPaneAgentSession(paneId: string, agentSessionId: string, hostedAgent?: AgentId): boolean {
     const pane = this.db.panes.get(paneId);
     if (!pane || pane.lastAgentSessionId === agentSessionId) return false;
+    // Hospedeira: o id só vale pro painel quando o agente
+    // hospedado É o agente do painel — ou o painel não tem agente nenhum, e
+    // aí aprende os dois juntos. Um `agy` aberto no shell de um painel que era
+    // do Claude não pode trocar a conversa que o `bridge resume` retomaria
+    // (`claude --resume <id do agy>` não acharia nada).
+    if (hostedAgent !== undefined) {
+      if (pane.lastAgent !== undefined && pane.lastAgent !== hostedAgent) return false;
+      this.db.panes.update({ ...pane, lastAgent: hostedAgent, lastAgentSessionId: agentSessionId });
+      return true;
+    }
     this.db.panes.update({ ...pane, lastAgentSessionId: agentSessionId });
     return true;
   }

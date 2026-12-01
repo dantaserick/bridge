@@ -73,8 +73,8 @@ describe('parseChord', () => {
     expect(isMatchableChord(parseChord('F5'))).toBe(true);
   });
 
-  it('parseia todos os 19 defaults sem tecla vazia', () => {
-    expect(KEY_ACTIONS).toHaveLength(19);
+  it('parseia todos os 20 defaults sem tecla vazia', () => {
+    expect(KEY_ACTIONS).toHaveLength(20);
     for (const action of KEY_ACTIONS) {
       expect(parseChord(DEFAULT_KEYBINDINGS[action]).key, action).not.toBe('');
     }

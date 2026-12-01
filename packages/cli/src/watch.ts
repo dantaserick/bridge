@@ -57,6 +57,42 @@ export interface WatchIo {
 const DEFAULT_IO: WatchIo = { out: (line) => console.log(line), status: (line) => console.error(line) };
 
 /**
+ * O que muda quando quem liga o socket NÃO é o `bridge watch`, e sim outro
+ * comando que precisa acompanhar o barramento até uma condição (hoje o
+ * `bridge ask`, esperando o `script.finished` do roteiro dele).
+ */
+export interface WatchOpts {
+  /**
+   * Fim do acompanhamento: `true` fecha o socket e o `cmdWatch` resolve `0`,
+   * como se o `Ctrl+C` tivesse sido dado. Sem isto o comando ficaria ligado
+   * pra sempre, que é o certo pro `watch` e errado pra quem só quer ver um
+   * trabalho terminar.
+   */
+  until?: (msg: Record<string, unknown>) => boolean;
+  /**
+   * Roda quando a inscrição está PROVADA de pé — o `hello` (o snapshot que
+   * abre toda conexão do `/ws`) chegou —, antes de qualquer evento
+   * interessante. É onde quem usa o `cmdWatch` como acompanhamento dispara o
+   * trabalho que vai GERAR os eventos: o `bridge ask` POSTa o roteiro aqui,
+   * porque POSTar antes do socket perderia o primeiro `script.step` (e, num
+   * roteiro rápido, o `script.finished` inteiro — o comando ficaria pendurado
+   * esperando um evento que já passou).
+   *
+   * `false`, ou um erro, fecha o socket na hora: o trabalho não começou, não
+   * há o que acompanhar. Quem chamou é que sabe o que fazer com a falha, então
+   * ela não sobe daqui.
+   */
+  onReady?: () => Promise<boolean>;
+  /**
+   * Formata E filtra o evento: `undefined` = "não é da minha conta", e aí nem
+   * o `--json` o imprime — é o que mantém o `hello` (que ignora o `?events=`,
+   * por ser o snapshot de abertura) fora do stream de quem pediu um filtro
+   * estreito. Ausente = a linha de sempre do `bridge watch`.
+   */
+  line?: (msg: Record<string, unknown>) => string | undefined;
+}
+
+/**
  * Fica ligado até o socket fechar (o `Ctrl+C` fecha por `SIGINT`). Devolve o
  * código de saída: `0` quando o fim foi pedido daqui, `1` quando o core caiu
  * ou recusou a conexão — do mesmo jeito que os outros comandos.
@@ -70,6 +106,7 @@ export function cmdWatch(
   json: boolean,
   lang: Language,
   io: WatchIo = DEFAULT_IO,
+  opts: WatchOpts = {},
 ): Promise<number> {
   const events = parseEvents(flags, lang);
   const query = new URLSearchParams({ token: instance.token });
@@ -78,6 +115,8 @@ export function cmdWatch(
   return new Promise<number>((resolve) => {
     const socket = new WebSocket(`ws://127.0.0.1:${instance.port}/ws?${query.toString()}`);
     let closedByUs = false;
+    /** O `onReady` roda UMA vez — o `hello` é um só, mas a guarda é barata. */
+    let pronto = false;
 
     /**
      * Tira os dois handlers de sinal. Roda no `close` (o caminho normal) E no
@@ -120,10 +159,29 @@ export function cmdWatch(
       } catch {
         msg = undefined;
       }
+      // Sem `opts.line` nada muda: o `--json` cospe o texto cru (mesmo o
+      // ilegível, que é informação de que veio lixo) e o humano ignora o que
+      // não for JSON. COM ele, quem decide se o evento sai é o chamador — nos
+      // dois modos, pra que o `--json` continue sendo só o que ele pediu.
+      const line = msg && opts.line ? opts.line(msg) : undefined;
+      const interessa = opts.line ? line !== undefined : true;
       if (json) {
-        io.out(text);
-      } else if (msg) {
-        io.out(humanLine(msg, lang));
+        if (interessa) io.out(text);
+      } else if (msg && interessa) {
+        io.out(line ?? humanLine(msg, lang));
+      }
+      if (msg && opts.until?.(msg)) stop();
+      // Depois de imprimir o `hello`, e só então: daqui em diante todo evento
+      // que o trabalho gerar já encontra este ouvinte de pé.
+      if (!pronto && msg?.type === 'hello') {
+        pronto = true;
+        void (async () => {
+          try {
+            if ((await opts.onReady?.()) === false) stop();
+          } catch {
+            stop();
+          }
+        })();
       }
     };
     // O `error` do WebSocket não conta o motivo (o evento é anônimo por

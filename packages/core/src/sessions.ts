@@ -1,7 +1,8 @@
 import type { EventBus } from './events.js';
 import { newId } from './ids.js';
-import { MAX_CONSECUTIVE_BLOCKED_STOPS } from './model.js';
-import type { AgentId, LastNotification, QuotaSnapshot, ResumeOutcome, ServerLimit, Session, SessionState } from './model.js';
+import { MAX_CONSECUTIVE_BLOCKED_STOPS, sanitizeDisplay } from './model.js';
+import type { AgentId, LastNotification, PendingQuestion, QuotaSnapshot, ResumeOutcome, ServerLimit, Session, SessionState } from './model.js';
+import { sameQuestion } from './question.js';
 
 /**
  * Quantos caminhos barrados a sessão guarda pro tooltip do selo 🛡 (dor
@@ -57,6 +58,8 @@ export class Sessions {
      * que chega minutos depois e só tem o id do Bridge na mão.
      */
     resumeRequested?: string;
+    /** Marca de quem abriu. */
+    tag?: string;
   }): Session {
     const now = Date.now();
     const session: Session = {
@@ -66,6 +69,7 @@ export class Sessions {
       kind: input.kind,
       agent: input.agent,
       resumeRequested: input.kind === 'agent' ? input.resumeRequested : undefined,
+      ...(input.tag ? { tag: input.tag } : {}),
       state: 'idle',
       pid: input.pid,
       startedAt: now,
@@ -117,8 +121,13 @@ export class Sessions {
       nextAwaiting !== session.awaitingSubagents;
     if (!changed) return session;
 
+    // 0.22.0 — a pergunta só existe enquanto a sessão espera o dono: qualquer
+    // troca de estado pra fora de `needs-input` (turno novo, `Stop`, ferramenta
+    // seguinte, `stuck`) a apaga.
+    const dropQuestion = stateChanged && nextState !== 'needs-input' && session.question !== undefined;
+    const { question: _question, ...withoutQuestion } = session;
     const updated: Session = {
-      ...session,
+      ...(dropQuestion ? withoutQuestion : session),
       state: nextState,
       detail: nextDetail,
       tool: nextTool,
@@ -137,7 +146,28 @@ export class Sessions {
       stateSince: updated.stateSince,
       serverLimit: updated.serverLimit,
     });
+    if (dropQuestion) this.bus.emit({ type: 'session.question', id, question: null });
     return updated;
+  }
+
+  /**
+   * 0.22.0 — grava (ou, com `null`, apaga) a pergunta pendente e emite
+   * `session.question`. A MESMA pergunta de novo é no-op: o Claude manda o
+   * `AskUserQuestion` no `PreToolUse` e de novo no `PermissionRequest`, e
+   * trocar o `id` no meio emitiria uma pergunta "nova" que é a mesma.
+   */
+  setQuestion(id: string, question: PendingQuestion | null): void {
+    const session = this.byId.get(id);
+    if (!session) return;
+    if (question === null) {
+      if (!session.question) return;
+      const { question: _dropped, ...rest } = session;
+      this.byId.set(id, rest);
+    } else {
+      if (session.question && sameQuestion(session.question, question)) return;
+      this.byId.set(id, { ...session, question });
+    }
+    this.bus.emit({ type: 'session.question', id, question });
   }
 
   /**
@@ -206,15 +236,30 @@ export class Sessions {
    * core) usa isso pra emitir UM `session.updated` por hospedagem, e não um por
    * hook — todo hook seguinte volta a passar por aqui.
    *
-   * Idempotente de propósito: uma sessão já hospedada mantém o `since` da
-   * promoção. Só o `clearHosted` abre caminho pra um `since` novo. Nada lê esse
+   * Idempotente de propósito: uma sessão já hospedada PELO MESMO agente mantém
+   * o `since` da promoção (agente diferente é troca — ver abaixo). Só o `clearHosted` abre caminho pra um `since` novo. Nada lê esse
    * campo hoje — ele está reservado pra um futuro "hospedando há N min" na
    * sidebar, que a 0.12.0 não desenha.
    */
   setHosted(id: string, agent: AgentId): Session | undefined {
     const session = this.byId.get(id);
-    if (!session || session.hosted) return undefined;
-    const updated: Session = { ...session, hosted: { agent, since: Date.now() } };
+    if (!session || session.hosted?.agent === agent) return undefined;
+    if (!session.hosted) {
+      const updated: Session = { ...session, hosted: { agent, since: Date.now() } };
+      this.byId.set(id, updated);
+      return updated;
+    }
+    // Troca de agente no MESMO shell (quem decide QUANDO é a rota).
+    // A conversa anterior acabou: id, caminhos e assunto eram dela, e o
+    // próximo hook do agente novo traz os seus.
+    const {
+      agentSessionId: _id,
+      transcriptPath: _transcript,
+      artifactDirectoryPath: _artifacts,
+      title: _title,
+      ...rest
+    } = session;
+    const updated: Session = { ...rest, hosted: { agent, since: Date.now() } };
     this.byId.set(id, updated);
     return updated;
   }
@@ -236,7 +281,8 @@ export class Sessions {
   clearHosted(id: string): Session | undefined {
     const session = this.byId.get(id);
     if (!session || !session.hosted) return undefined;
-    const { hosted: _hosted, ...rest } = session;
+    // O assunto era da conversa que acabou: o próximo Claude neste shell tem o seu.
+    const { hosted: _hosted, title: _title, ...rest } = session;
     this.byId.set(id, rest);
     return this.apply(id, { state: 'idle', detail: null, tool: null }) ?? this.byId.get(id);
   }
@@ -260,6 +306,22 @@ export class Sessions {
     if (!session || (session.kind !== 'agent' && !session.hosted)) return false;
     if (session.agentSessionId === agentSessionId) return false;
     this.byId.set(id, { ...session, agentSessionId });
+    return true;
+  }
+
+  /**
+   * Guarda os caminhos que TODO hook do Antigravity traz (o `transcript.jsonl`
+   * e a pasta de artefatos da conversa) — a recap lê o transcript por
+   * aqui. Mesmo contrato do `setAgentSessionId`: sessão de agente ou
+   * hospedeira, e `true` só quando algo mudou (um evento por conversa, não um
+   * por hook). Só memória: o caminho é da conversa viva, e uma retomada traz o
+   * seu no primeiro hook.
+   */
+  setTranscriptPaths(id: string, transcriptPath?: string, artifactDirectoryPath?: string): boolean {
+    const session = this.byId.get(id);
+    if (!session || (session.kind !== 'agent' && !session.hosted)) return false;
+    if (session.transcriptPath === transcriptPath && session.artifactDirectoryPath === artifactDirectoryPath) return false;
+    this.byId.set(id, { ...session, transcriptPath, artifactDirectoryPath });
     return true;
   }
 
@@ -311,6 +373,46 @@ export class Sessions {
     if (!session) return undefined;
     this.sawOutput.add(id);
     const updated: Session = { ...session, sawOutput: true };
+    this.byId.set(id, updated);
+    return updated;
+  }
+
+  /**
+   * O assunto da conversa, tirado do título que o Claude Code põe no terminal
+   * (OSC 0/2: `"✳ <assunto da conversa>"`, medido em 03/10). O glifo da
+   * frente é o spinner e muda a cada quadro, então só o texto conta, e só
+   * devolve sessão quando ele MUDA — um evento por assunto, não por quadro.
+   * O título padrão (`✳ Claude Code`) apaga o assunto: é conversa nova.
+   * Só vale título NO FORMATO do Claude, glifo + espaço + texto: o ConPTY
+   * também publica o caminho do executável (`C:\WINDOWS\SYSTEM32\cmd.exe`, o
+   * wrapper `.cmd`; medido no e2e de 03/10) e o `claude` cru da subida, e
+   * esses são ignorados sem apagar nada. Shell puro não entra.
+   */
+  noteTitle(id: string, raw: string): Session | undefined {
+    const shaped = /^[^\p{L}\p{N}\s]+\s+(.+)$/u.exec(raw);
+    if (!shaped) return undefined;
+    const text = sanitizeDisplay(shaped[1]!, 80).trim();
+    return this.setTitle(id, text && !/^claude code$/i.test(text) ? text : undefined);
+  }
+
+  /**
+   * 0.22.0 — o assunto da conversa do Antigravity, que o `agy` não escreve no
+   * título do terminal: vem do `conversation_summaries.db`
+   * (`agyConversationTitle`). Mesma limpeza e mesmo teto do `noteTitle`, e o
+   * mesmo contrato (sessão só quando MUDA). Texto vazio não apaga nada: é a
+   * conversa cujo título o `agy` ainda não gerou.
+   */
+  noteAgentTitle(id: string, raw: string): Session | undefined {
+    const text = sanitizeDisplay(raw, 80).trim();
+    return text ? this.setTitle(id, text) : undefined;
+  }
+
+  /** O título novo, só em sessão de agente (ou hospedeira) e só quando muda. */
+  private setTitle(id: string, title: string | undefined): Session | undefined {
+    const session = this.byId.get(id);
+    if (!session || (session.kind !== 'agent' && !session.hosted)) return undefined;
+    if (title === session.title) return undefined;
+    const updated: Session = { ...session, title };
     this.byId.set(id, updated);
     return updated;
   }
@@ -388,8 +490,11 @@ export class Sessions {
     // prova pendurada deixava o selo laranja no `GET /api/state` de um painel
     // que já morreu. O bookkeeping do detector some pelo mesmo motivo.
     this.stateBeforeLimit.delete(id);
-    this.byId.set(id, { ...session, state: 'exited', exitCode, serverLimit: undefined, stateSince: Date.now() });
+    const { question, ...rest } = session;
+    this.byId.set(id, { ...rest, state: 'exited', exitCode, serverLimit: undefined, stateSince: Date.now() });
     this.bus.emit({ type: 'session.exited', id, exitCode });
+    // A pergunta morre com o processo que a fez.
+    if (question) this.bus.emit({ type: 'session.question', id, question: null });
   }
 
   remove(id: string): void {

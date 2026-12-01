@@ -7,12 +7,12 @@
  * provando é a decisão da rota, e subir um processo de agente só acrescentaria
  * flakiness a um teste sobre JSON.
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createCore } from '../src/core.js';
 import type { Core } from '../src/core.js';
-import type { Session, Workspace } from '../src/model.js';
+import type { AgentId, Session, Workspace } from '../src/model.js';
 import { realPathOfExisting } from '../src/scopeGuard.js';
 import { isDisplaySafe } from '@bridge/shared';
 import { tmpDir } from './tmp.js';
@@ -35,7 +35,9 @@ interface Cenario {
  * Um core com um workspace de TAREFA (worktree `a`) e um worktree irmão `b` no
  * mesmo repo, com uma sessão de agente de pé no `a`. É o cenário da dor.
  */
-function cenario(opts: { crossAccess?: boolean; scopeGuard?: boolean; wsl?: boolean } = {}): Cenario {
+function cenario(
+  opts: { crossAccess?: boolean; scopeGuard?: boolean; wsl?: boolean; agent?: AgentId } = {},
+): Cenario {
   const profileDir = tmpDir('bridge-scope-api-');
   const repo = realPathOfExisting(tmpDir('bridge-scope-repo-'))!;
   const a = join(repo, '.worktrees', 'tarefa-a');
@@ -64,7 +66,7 @@ function cenario(opts: { crossAccess?: boolean; scopeGuard?: boolean; wsl?: bool
     paneId: pane.id,
     workspaceId: workspace.id,
     kind: 'agent',
-    agent: 'claude',
+    agent: opts.agent ?? 'claude',
     cwd: a,
   });
   return { core, workspace: withWorktree, session, a, b, repo };
@@ -87,6 +89,9 @@ interface PreToolUsePayload {
    * daqui manda coisa que não é caminho.
    */
   cwd?: unknown;
+  /** Antigravity: o payload é camelCase e a ferramenta vem em `toolCall`. */
+  conversationId?: string;
+  toolCall?: { name: string; args?: Record<string, unknown> };
 }
 
 function preToolUse(
@@ -304,6 +309,81 @@ describe('POST /hooks/:id/PreToolUse — guarda de escopo', () => {
     });
     const res = await preToolUse(c.core, shell.id, { tool_name: 'Read', tool_input: { file_path: join(c.b, 'x.ts') } });
     expect((res.json() as DenyBody).hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+});
+
+describe('PreToolUse do Antigravity — `toolCall` e `decision: deny`', () => {
+  let core: Core | undefined;
+
+  afterEach(async () => {
+    if (core) {
+      await core.stop();
+      core = undefined;
+    }
+  });
+
+  it('write_to_file no worktree IRMÃO volta `{ decision: deny, reason }` e soma no contador', async () => {
+    const c = cenario({ agent: 'antigravity' });
+    core = c.core;
+    const alvo = join(c.b, 'alheio.ts');
+    const res = await preToolUse(c.core, c.session.id, {
+      conversationId: 'conv-1',
+      toolCall: { name: 'write_to_file', args: { TargetFile: alvo } },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { decision?: string; reason?: string };
+    expect(body).toEqual({ decision: 'deny', reason: expect.any(String) });
+    expect(body.reason).toContain(alvo);
+    expect(c.core.deps.sessions.get(c.session.id)?.scopeBlocks?.count).toBe(1);
+  });
+
+  it('o mesmo payload DENTRO do worktree passa ao adaptador e responde {}', async () => {
+    const c = cenario({ agent: 'antigravity' });
+    core = c.core;
+    const res = await preToolUse(c.core, c.session.id, {
+      conversationId: 'conv-1',
+      toolCall: { name: 'write_to_file', args: { TargetFile: join(c.a, 'meu.ts') } },
+    });
+    expect(res.json()).toEqual({});
+    const s = c.core.deps.sessions.get(c.session.id);
+    expect(s?.tool).toBe('write_to_file');
+    expect(s?.scopeBlocks).toBeUndefined();
+  });
+
+  /**
+   * O `agy` que o Claude roda pelo Bash manda o `PreToolUse` dele
+   * pra sessão do Claude (formato divergente). A rota não pode
+   * gravar nada do filho na sessão, mas a guarda vale pra ele: filho fora do
+   * worktree também não escreve. O `deny` sai no formato do PAYLOAD (é o agy
+   * que vai ler).
+   */
+  it('PreToolUse de agy numa sessão Claude, fora do worktree: deny no formato do agy', async () => {
+    const c = cenario();
+    core = c.core;
+    const alvo = join(c.b, 'alheio.ts');
+    const res = await preToolUse(c.core, c.session.id, {
+      conversationId: 'conv-filho',
+      toolCall: { name: 'write_to_file', args: { TargetFile: alvo } },
+    });
+    expect(res.json()).toEqual({ decision: 'deny', reason: expect.stringContaining(alvo) });
+    // Nada do filho na sessão do pai além do contador da guarda.
+    expect(c.core.deps.sessions.get(c.session.id)?.agentSessionId).toBeUndefined();
+  });
+
+  it('PreToolUse de agy numa sessão Claude, dentro do worktree: {} sem tocar na sessão', async () => {
+    const c = cenario();
+    core = c.core;
+    const antes = c.core.deps.sessions.get(c.session.id)!;
+    const res = await preToolUse(c.core, c.session.id, {
+      conversationId: 'conv-filho',
+      toolCall: { name: 'write_to_file', args: { TargetFile: join(c.a, 'meu.ts') } },
+    });
+    expect(res.json()).toEqual({});
+    const s = c.core.deps.sessions.get(c.session.id)!;
+    expect(s.tool).toBe(antes.tool);
+    expect(s.state).toBe(antes.state);
+    expect(s.scopeBlocks).toBeUndefined();
+    expect(s.agentSessionId).toBeUndefined();
   });
 });
 
@@ -625,5 +705,157 @@ describe('PreToolUse — o `cwd` do payload manda no caminho relativo', () => {
     });
     expect(res.json()).toEqual({});
     expect(c.core.deps.sessions.get(shell.id)?.scopeBlocks).toBeUndefined();
+  });
+});
+
+/**
+ * O custo da guarda no caminho quente. A raiz do
+ * workspace é memoizada (o `realpath` dela custava até 64 chamadas síncronas
+ * por `PreToolUse`), mas o caminho do AGENTE continua resolvido a cada
+ * chamada: é esse `realpath` que fecha o desvio por symlink.
+ */
+describe('PreToolUse — raiz memoizada por workspace', () => {
+  let core: Core | undefined;
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    if (core) {
+      await core.stop();
+      core = undefined;
+    }
+  });
+
+  it('a segunda chamada só resolve o caminho do agente; mudança no workspace resolve a raiz de novo', async () => {
+    const c = cenario();
+    core = c.core;
+    const spy = vi.spyOn(realpathSync, 'native');
+    const ler = (): Promise<unknown> =>
+      preToolUse(c.core, c.session.id, { tool_name: 'Read', tool_input: { file_path: join(c.a, 'meu.ts') } });
+
+    await ler();
+    expect(spy).toHaveBeenCalledTimes(2); // raiz + alvo
+    spy.mockClear();
+    await ler();
+    expect(spy).toHaveBeenCalledTimes(1); // só o alvo
+    spy.mockClear();
+
+    // Qualquer gravação do layout (aqui, o ambiente) derruba a memória.
+    c.core.deps.layout.setWorkspaceEnvironment(c.workspace.id, undefined);
+    await ler();
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it('a raiz acompanha o workspace: worktree trocado pra `b` libera `b` e barra `a`', async () => {
+    const c = cenario();
+    core = c.core;
+    const ler = async (file: string): Promise<string | undefined> =>
+      ((await preToolUse(c.core, c.session.id, { tool_name: 'Read', tool_input: { file_path: file } })).json() as DenyBody)
+        .hookSpecificOutput?.permissionDecision;
+
+    expect(await ler(join(c.b, 'alheio.ts'))).toBe('deny');
+    c.core.deps.layout.setWorkspaceGit(c.workspace.id, { worktree: { base: 'main', path: c.b } });
+    expect(await ler(join(c.b, 'alheio.ts'))).toBeUndefined();
+    expect(await ler(join(c.a, 'meu.ts'))).toBe('deny');
+  });
+
+  it('gravação direta no banco (sem `layout.changed`) também não deixa raiz velha', async () => {
+    const c = cenario();
+    core = c.core;
+    const ler = async (file: string): Promise<string | undefined> =>
+      ((await preToolUse(c.core, c.session.id, { tool_name: 'Read', tool_input: { file_path: file } })).json() as DenyBody)
+        .hookSpecificOutput?.permissionDecision;
+
+    expect(await ler(join(c.b, 'alheio.ts'))).toBe('deny');
+    c.core.deps.db.workspaces.update({ ...c.workspace, worktree: { base: 'main', path: c.b } });
+    expect(await ler(join(c.b, 'alheio.ts'))).toBeUndefined();
+  });
+
+  it('worktree que sumiu do disco (`workspace.git` com `missing`) desliga a guarda como antes', async () => {
+    const c = cenario();
+    core = c.core;
+    const ler = async (file: string): Promise<string | undefined> =>
+      ((await preToolUse(c.core, c.session.id, { tool_name: 'Read', tool_input: { file_path: file } })).json() as DenyBody)
+        .hookSpecificOutput?.permissionDecision;
+
+    expect(await ler(join(c.b, 'alheio.ts'))).toBe('deny');
+    // Simula a raiz sumindo: o `realpath` dela passa a falhar.
+    const real = realpathSync.native;
+    vi.spyOn(realpathSync, 'native').mockImplementation(((p: string) => {
+      if (p.startsWith(c.a)) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      return real(p);
+    }) as typeof realpathSync.native);
+    c.core.deps.bus.emit({
+      type: 'workspace.git',
+      workspaceId: c.workspace.id,
+      git: { branch: 'x', base: 'main', ahead: 0, dirty: 0, at: Date.now(), error: 'missing' },
+    });
+    expect(await ler(join(c.b, 'alheio.ts'))).toBeUndefined();
+  });
+});
+
+/**
+ * Um agente em laço num caminho de fora não pode
+ * virar uma rajada de `session.updated` pro `/ws`. A primeira recusa sai na
+ * hora; as seguintes dentro da janela viram UM evento no fim dela, com o
+ * estado mais novo.
+ */
+describe('PreToolUse — `session.updated` da recusa coalescido por sessão', () => {
+  let core: Core | undefined;
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    if (core) {
+      await core.stop();
+      core = undefined;
+    }
+  });
+
+  it('dez recusas seguidas viram dois eventos: a primeira e a última', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const c = cenario();
+    core = c.core;
+    const vistos: Session[] = [];
+    c.core.deps.bus.on((ev) => {
+      if (ev.type === 'session.updated') vistos.push(ev.session);
+    });
+    for (let i = 0; i < 10; i += 1) {
+      await preToolUse(c.core, c.session.id, { tool_name: 'Read', tool_input: { file_path: join(c.b, `x${i}.ts`) } });
+    }
+    expect(vistos.map((s) => s.scopeBlocks?.count)).toEqual([1]);
+    vi.advanceTimersByTime(1000);
+    expect(vistos.map((s) => s.scopeBlocks?.count)).toEqual([1, 10]);
+    // Janela fechada: a próxima recusa volta a sair na hora.
+    await preToolUse(c.core, c.session.id, { tool_name: 'Read', tool_input: { file_path: join(c.b, 'y.ts') } });
+    expect(vistos.map((s) => s.scopeBlocks?.count)).toEqual([1, 10, 11]);
+  });
+
+  it('recusa única na janela não gera evento repetido no fim dela', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const c = cenario();
+    core = c.core;
+    const vistos: Session[] = [];
+    c.core.deps.bus.on((ev) => {
+      if (ev.type === 'session.updated') vistos.push(ev.session);
+    });
+    await preToolUse(c.core, c.session.id, { tool_name: 'Read', tool_input: { file_path: join(c.b, 'x.ts') } });
+    vi.advanceTimersByTime(1000);
+    expect(vistos).toHaveLength(1);
+  });
+
+  it('sessão removida com evento pendente: nada sai e o timer morre junto', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const c = cenario();
+    core = c.core;
+    await preToolUse(c.core, c.session.id, { tool_name: 'Read', tool_input: { file_path: join(c.b, 'x.ts') } });
+    await preToolUse(c.core, c.session.id, { tool_name: 'Read', tool_input: { file_path: join(c.b, 'y.ts') } });
+    const vistos: string[] = [];
+    c.core.deps.bus.on((ev) => {
+      if (ev.type === 'session.updated') vistos.push(ev.session.id);
+    });
+    const antes = vi.getTimerCount();
+    c.core.deps.sessions.remove(c.session.id);
+    expect(vi.getTimerCount()).toBe(antes - 1);
+    vi.advanceTimersByTime(1000);
+    expect(vistos).toEqual([]);
   });
 });

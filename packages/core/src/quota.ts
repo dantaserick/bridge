@@ -39,7 +39,7 @@ export function isTranscriptPath(path: string): boolean {
 }
 
 /** Lê no máximo os últimos `TRANSCRIPT_TAIL_BYTES` do arquivo, sem carregar o resto. */
-function readTail(path: string, size: number): string {
+export function readTail(path: string, size: number): string {
   const length = Math.min(size, TRANSCRIPT_TAIL_BYTES);
   const position = Math.max(0, size - length);
   const buffer = Buffer.allocUnsafe(length);

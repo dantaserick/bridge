@@ -87,6 +87,12 @@ export const workspaceSchema = z.object({
   cwd: z.string().min(1),
   name: z.string().optional(),
   environment: environmentSchema.optional(),
+  /**
+   * Sobe o agente no primeiro painel na MESMA chamada, com o painel reservado
+   * desde o `layout.changed` (ver `openWorkspace` no core). Mesmo enum do
+   * `taskSchema`.
+   */
+  agent: z.enum(['claude', 'antigravity', 'codex', 'gemini']).optional(),
 });
 
 /**
@@ -139,7 +145,7 @@ export const sessionSchema = z
   .object({
     paneId: z.string().min(1),
     kind: z.enum(['shell', 'agent']),
-    agent: z.enum(['claude', 'codex', 'gemini']).optional(),
+    agent: z.enum(['claude', 'antigravity', 'codex', 'gemini']).optional(),
     cwd: z.string().optional(),
     model: z.string().optional(),
     cols: z.number().int().positive().optional(),
@@ -172,6 +178,15 @@ export const sessionSchema = z
       .max(64)
       .regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/, { message: 'core.erro.conversaInvalida' satisfies MessageKey })
       .optional(),
+    /**
+     * Marca de quem abriu (ver `Session.tag`). Forma fechada —
+     * minúscula, dígito e hífen, até 32 — porque vai pro snapshot que a UI e a
+     * CLI leem: não é lugar de texto livre.
+     */
+    tag: z
+      .string()
+      .regex(/^[a-z][a-z0-9-]{0,31}$/)
+      .optional(),
     })
   // BU-15: campo desconhecido vira 400 em vez de sumir em silêncio. O
   // `replaceLiveShell` já era inalcançável por esta rota (a rota passa os
@@ -185,7 +200,7 @@ export const taskSchema = z
     repoPath: z.string().min(1).optional(),
     name: z.string().min(1),
     base: refSchema.optional(),
-    agent: z.enum(['claude', 'codex', 'gemini']).optional(),
+    agent: z.enum(['claude', 'antigravity', 'codex', 'gemini']).optional(),
     /**
      * Dor #2 — ambiente da tarefa. Omitido, o core HERDA o dos workspaces do
      * mesmo repositório; informado, manda.
@@ -348,6 +363,56 @@ export const configPatchSchema = z
       .optional(),
   })
   .strict();
+
+/**
+ * `POST /api/sessions/:id/script` — o roteiro: a lista de prompts que o core
+ * DIGITA no PTY da sessão, um por vez, esperando o agente terminar entre eles.
+ * É por aqui que o `bridge ask` manda o pedido, como roteiro de um passo.
+ *
+ * Nenhuma delas é decorativa:
+ *
+ * - `version: 1` literal — o roteiro é um arquivo que a pessoa escreve à mão e
+ *   guarda; sem versão, mudar a forma um dia quebraria os arquivos de todo
+ *   mundo em silêncio;
+ * - `prompt` sem `\r` nem `\n` — a quebra de linha É o Enter no terminal do
+ *   agente. Um prompt com quebra dentro mandaria meio pedido e depois a outra
+ *   metade como um segundo turno, e o `waitFor` do passo esperaria pelo turno
+ *   errado. Quem quer duas mensagens escreve dois passos;
+ * - `typingMs` até 500 e `pauseMs` até 60 000 — são ritmo de digitação, não
+ *   controle de fluxo;
+ * - 200 passos e 4 000 caracteres — o teto do que é um roteiro e não um
+ *   programa. Sem eles, um corpo de 50 MB viraria horas de `setTimeout`
+ *   agendados dentro do core.
+ *
+ * `session` é opcional e o core NÃO o usa: quem manda é o `:id` da URL. Ele
+ * existe pro arquivo de roteiro dizer pra qual sessão foi escrito — é a CLI
+ * que resolve esse nome antes de chamar a rota.
+ */
+export const scriptSchema = z
+  .object({
+    version: z.literal(1),
+    session: z.string().min(1).optional(),
+    steps: z
+      .array(
+        z
+          .object({
+            prompt: z
+              .string()
+              .min(1)
+              .max(4000)
+              .refine((p) => !/[\r\n]/.test(p), { message: 'core.erro.roteiroPrompt' satisfies MessageKey }),
+            typingMs: z.number().int().min(0).max(500).optional(),
+            pauseMs: z.number().int().min(0).max(60000).optional(),
+            waitFor: z.enum(['done', 'idle', 'none']).optional(),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(200),
+  })
+  .strict();
+
+export type ScriptInput = z.infer<typeof scriptSchema>;
 
 /**
  * `POST /api/launcher/launch-now` — solta um lançamento da fila ignorando o

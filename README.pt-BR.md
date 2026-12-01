@@ -3,8 +3,8 @@
 > **English:** [`README.md`](README.md).
 
 Um app de desktop para Windows que roda **vários agentes de código lado a
-lado**. Cada sessão do Claude Code vive num painel de terminal, o Bridge lê os
-*hooks* dela e mostra numa sidebar o que cada uma está fazendo — pensando,
+lado**. Cada sessão do Claude Code ou do Antigravity vive num painel de
+terminal, o Bridge lê os *hooks* dela e mostra numa sidebar o que cada uma está fazendo — pensando,
 esperando permissão, terminou, travou — e avisa por toast nativo quando uma
 precisa de você. É a resposta Windows ao [cmux](https://github.com/manaflow-ai/cmux),
 que só existe no macOS.
@@ -23,10 +23,15 @@ O que ele faz, em uma linha cada:
   a tela do terminal.
 - **Uma tarefa = um `git worktree`** — branch e worktree criados juntos,
   `+N ~M` na sidebar, merge e remoção pelo menu.
-- **CLI `bridge`** — `list`, `notify`, `send`, `open`, `resume`… O agente pode
-  chamar `bridge notify "terminei"` de dentro da própria sessão.
+- **Claude Code e Antigravity, lado a lado** — o `agy` do Antigravity roda num
+  painel como o Claude Code, com os mesmos estados, notificações, consumo e
+  guarda de escopo; `Ctrl+Shift+A` abre.
+- **CLI `bridge`** — `list`, `notify`, `send`, `ask`, `resume`… O agente pode
+  chamar `bridge notify "terminei"` de dentro da própria sessão, ou
+  `bridge ask` para pedir uma segunda opinião ao outro agente.
 - **Retomar onde parou** — ao reabrir, cada painel volta com
-  `claude --resume <id>` da conversa que estava ali.
+  `claude --resume <id>` (ou `agy --conversation <id>`) da conversa que estava
+  ali.
 
 Tudo é local: o core escuta só em `127.0.0.1`, com token por instância, e nada
 sai da máquina.
@@ -58,8 +63,10 @@ projetos são fictícios e os "agentes" só disparam os hooks do Claude Code.
 - **Node.js 22 ou mais novo, no `PATH`.** O core roda como processo Node
   separado e o instalador **não** embute um Node. Sem ele, o app abre um
   diálogo dizendo exatamente isso.
-- O agente que você for usar instalado por conta própria — hoje o adaptador
-  testado é o do **Claude Code** (`claude` no `PATH`).
+- O agente que você for usar, instalado por conta própria: o **Claude Code**
+  (`claude` no `PATH`) e/ou a CLI do **Antigravity** (`agy`, no `PATH` ou em
+  `%LOCALAPPDATA%\agy\bin`). Cada um é opcional; sem o `agy`, as entradas do
+  Antigravity avisam que ele não está instalado.
 
 ## Instalar
 
@@ -97,13 +104,14 @@ detalhes de build, empacotamento e teste estão em
 
 ## Status
 
-**0.15.0 — pré-release.** É o que o autor usa todo dia, na máquina dele, e
+**0.22.2 — pré-release.** É o que o autor usa todo dia, na máquina dele, e
 funciona; mas é uma versão pública recente, sem instalador assinado e sem
 bateria de testes em máquinas de outras pessoas. Espere arestas, e abra uma
 issue quando encontrar uma.
 
 O que cada versão entregou está no [`CHANGELOG.md`](CHANGELOG.md) — de 0.1.0
-(núcleo e status) até 0.15.0, passando pela 0.13.0 (**o app
+(núcleo e status) até 0.22.2 (**o Antigravity ao lado do Claude Code**, o
+`bridge ask` e o consumo por agente), passando pela 0.13.0 (**o app
 inteiro em português ou em inglês**, com a troca valendo na hora), pela
 0.12.2 (a sidebar com todos os workspaces abertos, o selo 🛡 que some ao liberar o acesso e a linha de status
 fora do terminal), pela 0.12.1 (a restauração que sobrevive a uma morte não
@@ -585,6 +593,106 @@ shell" (ou `PATCH /api/config { "sessions": { "hostedAgents": false } }`).
 Ligar ou desligar vale para o **próximo** shell que você abrir; uma hospedagem
 em curso termina sozinha, do jeito normal. Numa máquina sem `claude` no PATH
 nada disso acontece: sem alvo, não há wrapper nem `PATH` mexido.
+
+## O Antigravity ao lado do Claude Code (0.22.2)
+
+O segundo agente do Bridge é o **agente de linha de comando do Antigravity, o
+`agy`**. Ele roda num painel exatamente como o Claude Code: tem anel na
+sidebar, dispara as notificações "Aguardando você" e "Terminou o turno", conta
+no `sessions.maxConcurrentAgents`, passa pela fila do escalonador, obedece à
+guarda de escopo entre worktrees e volta ao reabrir. Nada do Claude Code muda
+se você nunca o abrir.
+
+**O que você precisa.** O `agy` instalado por conta própria. O Bridge o acha
+com `where.exe agy` e, se não achar, em `%LOCALAPPDATA%\agy\bin\agy.exe`. Sem
+`agy`, as entradas do Antigravity respondem "o Antigravity (agy) não está
+instalado" e mais nada é afetado. `BRIDGE_ANTIGRAVITY_BIN` força um binário
+específico (as suítes de teste usam isso para apontar para um falso). O
+Antigravity num workspace **WSL** ainda não é suportado.
+
+**Como abrir.**
+
+| De onde | O que faz |
+|---|---|
+| `Ctrl+Shift+A` | abre o Antigravity no painel focado (ação `agent.antigravity`, remapeável em Configurações → Atalhos como "Antigravity no painel") |
+| "Abrir Antigravity" | o botão do painel vazio, ao lado do botão do Claude |
+| "Novo Antigravity" | no menu "⋯" do workspace, ao lado de "Novo Claude Code": uma aba nova com ele |
+| Diálogo de nova tarefa | o campo "Agente" (Claude Code / Antigravity) escolhe qual agente sobe no primeiro painel da tarefa |
+| `bridge new --agent antigravity` | e `bridge task new … --agent antigravity`; `agy` vale como apelido (ver "CLI `bridge`") |
+| `agy` digitado num shell | a sessão vira hospedeira no primeiro hook, como o `claude` (ver "O Claude Code que você abre dentro de um shell"): a linha diz `antigravity` e o shell continua vivo |
+
+**O que o Bridge grava na sua máquina.** O Claude Code aceita um arquivo
+`--settings` por sessão; o Antigravity lê **um único `hooks.json` global**,
+então não há nada a entregar por painel. Por isso o Bridge grava, em
+`~/.gemini/config` (e nunca no seu repositório):
+
+- `hooks.json` — só a chave `bridge`, com os cinco eventos que o Bridge usa
+  (`PreInvocation`, `PostInvocation`, `PreToolUse`, `PostToolUse`, `Stop`).
+  Toda outra chave do arquivo é preservada; a gravação é atômica; um arquivo
+  que o Bridge não consegue interpretar é copiado para `hooks.json.bridge-bak`
+  antes de ser substituído; e um arquivo que existe mas não se consegue ler
+  (travado por outro processo, sem permissão) fica intocado (nos dois casos o
+  core registra um aviso no log);
+- `bridge-hook.cmd` — um wrapper de duas linhas (`@setlocal
+  DisableDelayedExpansion`, depois a chamada) que roda o mesmo shim do Claude
+  Code, com o token `@env`, para o shim tirar o id da sessão do
+  `BRIDGE_SESSION` que o `agy` herdou do terminal do Bridge;
+- `skills/bridge-peer-review/SKILL.md` — a skill para pedir uma segunda opinião
+  ao outro agente (ver "Pedir a opinião do outro agente", na seção da CLI). O
+  mesmo arquivo vai para `~/.claude/skills/bridge-peer-review/`, para o Claude
+  Code. Os dois só são regravados quando o conteúdo muda.
+
+Tudo isso é gravado quando uma sessão do Antigravity é lançada e, se o `agy`
+estiver instalado, uma vez na subida do core. Como o `hooks.json` é global, ele
+também alcança um `agy` aberto **fora** do Bridge: ali o shim não encontra
+`BRIDGE_SESSION`, responde na hora, sem rede, e o `agy` segue como se o hook
+não existisse (no `PreToolUse` a resposta neutra é `{"decision":"ask"}`, que
+devolve a decisão à política do próprio `agy` — nunca `allow`). O shim também
+ignora um hook cujo formato de payload não bate com o agente da sessão: um
+`agy -p` rodado pelo Bash de um Claude Code herda o `BRIDGE_SESSION` dele, e
+não pode sobrescrever o estado nem o id de retomada da sessão do Claude.
+
+**Estados.** Os mesmos anéis do Claude Code, a partir dos eventos do `agy`:
+
+| Evento | Estado |
+|---|---|
+| `PreInvocation` (começo do turno), `PostInvocation`, `PostToolUse` | `running`, detalhe "pensando…" |
+| `PreToolUse` | `running`, com a ferramenta e o argumento (`run_command` mostra a linha de comando) |
+| `PreToolUse` de `ask_question` | `needs-input`, "Aguardando você" + notificação |
+| `Stop`, normal | `done` + notificação; mas `running` quando o `agy` diz que ainda há tarefa em segundo plano |
+| `Stop`, `USER_CANCELED` | `idle` — foi você, não há o que anunciar |
+| `Stop` por erro ou teto de orçamento | `stuck` + notificação |
+
+**"Aguardando permissão".** Quando o `agy` vai rodar um comando, ele mostra o
+diálogo "Run this command?", que **não dispara hook nenhum**. O Bridge o
+reconhece pela tela do terminal — confere o comando que o `PreToolUse`
+anunciou com o que está desenhado — e marca a sessão como `needs-input` com o
+detalhe "aguardando permissão" e a mesma notificação dos pedidos de permissão
+do Claude Code. O Bridge só *mostra* esse estado: nunca responde ao diálogo
+por você.
+
+**Guarda de escopo.** As ferramentas de escrita de arquivo do `agy`
+(`write_to_file`, `replace_file_content`, `multi_replace_file_content`, campo
+`TargetFile`) são resolvidas como as do Claude Code e recusadas fora do
+workspace, com o mesmo texto de motivo, no formato que o `agy` espera
+(`{ "decision": "deny", "reason": … }`).
+
+**Título e contexto.** O `agy` não escreve o título da conversa no terminal,
+então a sidebar lê o assunto do `conversation_summaries.db` dele (em
+`~/.gemini/antigravity-cli`, ou `BRIDGE_ANTIGRAVITY_HOME`); a linha de contexto
+da sessão mostra o tamanho do contexto e o modelo da última resposta, lidos do
+transcript. A sidebar e as notificações põem a **marca do agente** (a faísca do
+Claude Code, o arco do Antigravity) antes do anel de estado.
+
+**Retomar.** O id da conversa vem dos hooks (`conversationId`) e fica gravado
+no painel; ao reabrir ou no `bridge resume`, o painel roda
+`agy --conversation <id>` — o `agy` não tem a flag `--model`, então o modelo é
+o que ele guarda para aquela conversa. A faixa "retomando a sessão anterior do
+Antigravity" cita o agente do painel, e não sempre o Claude.
+
+**Consumo.** Os limites do Antigravity, os tokens e a visão por agente do
+painel de Uso estão descritos em "Consumo por agente", dentro de "O painel
+"Uso"".
 
 ## Limite do servidor × limite de uso e o escalonador
 
@@ -1082,6 +1190,41 @@ Com `usage.showCost` **desligado** o painel não escreve dinheiro em lugar
 nenhum: o cartão e as colunas de custo somem e o gráfico passa a contar tokens
 por dia.
 
+#### Consumo por agente
+
+O cabeçalho do painel tem um seletor **Agente**, **Claude | Antigravity**
+(`GET /api/usage?agent=`, `claude` por padrão). O Claude é o que as seções
+acima descrevem. O Antigravity tem uma fonte própria para cada pergunta:
+
+- **Limites.** O `agy` não guarda a cota em disco, então o core pergunta a ele:
+  `agy -p "/usage" --output-format json` — sem turno de modelo, sem token,
+  cerca de um segundo. A leitura acontece na subida, quando o `Stop` de uma
+  sessão `agy` chega (no máximo uma por minuto), a cada 5 minutos enquanto
+  houver sessão `agy` viva, e quando o painel pede
+  (`POST /api/usage/limits/refresh`); uma leitura por vez, e uma leitura que
+  falha mantém o último retrato. As janelas são `agy:<id>` (5 h e semana)
+  **por grupo de cota** — "Gemini Models", "Claude and GPT models" e o que mais
+  o `agy` informar — e moram no `usage_limits` ao lado das do Claude, sem uma
+  apagar a outra. A sonda roda com `AGY_CLI_DISABLE_AUTO_UPDATE=true` e sem
+  `windowsHide`, para nenhuma janela de console piscar na tela (ver o
+  CHANGELOG, 0.22.2).
+- **Tokens.** Do `transcript_full.jsonl` do `agy`, por dia × modelo × projeto.
+  A linha não traz modelo nem projeto: o modelo vem do último
+  `<USER_SETTINGS_CHANGE>` antes da resposta, e o projeto do
+  `conversation_summaries.db`. Só números, nomes de modelo e caminhos de
+  projeto são guardados — nunca conteúdo de conversa.
+- **Custo.** Sempre "—": não há tabela de preço do Antigravity.
+- **A coluna "Cota".** Na tabela por modelo, cada modelo do Antigravity mostra
+  o grupo de cota e a barra de 5 h desse grupo, ao lado dos tokens que gastou —
+  a pergunta "esse modelo ainda tem cota?" junto de quem está gastando.
+- **Na sidebar.** Uma faixa abaixo dos limites do Claude mostra o grupo de cota
+  do modelo em uso: o da sessão `agy` focada, senão o de qualquer sessão `agy`;
+  sem nenhuma, o grupo mais consumido. Enquanto nenhum dado do `agy` chegou, o
+  painel diz "Sem dados de limite do Antigravity ainda."; sem nada a ler, diz
+  onde procurou ("Nenhum consumo do Antigravity encontrado em …").
+
+O `bridge usage` é o relatório do Claude; a visão do Antigravity está no painel.
+
 #### Na sidebar
 
 Os limites são da **conta**, não do workspace — por isso ficam num bloco único
@@ -1277,6 +1420,12 @@ pra ligar de volta.
 5. **O shim nunca derruba o agente**: timeout de 5 s, qualquer falha (porta
    fechada, token errado, 4xx/5xx, JSON quebrado) vira `{}` — linha vazia no
    StatusLine — e `exit 0`.
+
+O Antigravity passa pelo mesmo shim e pela mesma rota `/hooks/*`, mas o
+encanamento é outro: o `agy` não tem settings por sessão, então ele chama um
+`hooks.json` global que o Bridge grava uma vez, e o id da sessão vem do
+`BRIDGE_SESSION` em vez da linha de comando (o token `@env`). O adaptador é
+`adapters/antigravity.ts`; ver "O Antigravity ao lado do Claude Code" acima.
 
 Segurança da rota: `/hooks/*` exige o token na query **e** recusa qualquer
 request que traga header `Origin` (só processo local bate ali, nunca um
@@ -1684,12 +1833,14 @@ variável que o Bridge injeta em todo PTY que ele cria (spec §3). Sem
 bridge notify "texto" [--session <id>]
 bridge list [--json]                                     # id, workspace, estado, detail, há quanto tempo
 bridge focus <sessionId|workspace>                        # leva a janela até a sessão: workspace, aba, painel
-bridge new [--agent claude] [--cwd <pasta>] [--workspace <id>] [--split v|h]
-bridge task new <repo> <nome> [--base <branch>] [--no-agent]   # <repo> = id conhecido ou pasta
+bridge new [--agent claude|antigravity|agy] [--cwd <pasta>] [--workspace <id>] [--split v|h]
+bridge task new <repo> <nome> [--base <branch>] [--no-agent] [--agent claude|antigravity|agy]   # <repo> = id conhecido ou pasta
 bridge task merge <workspace> [--no-ff]                   # default ff-only; --no-ff se recusar com not-ff
 bridge task rm <workspace>
 bridge resume [paneId]                                    # retoma a conversa do agente daquele painel
 bridge send <sessionId> "texto"                           # escreve no stdin (a CLI põe o \r)
+bridge ask [--agent claude|antigravity|agy] [--session <id>] [--new] [--workspace <nome|id>] [--split v|h] "pedido"
+                                                          # pergunta ao outro agente e imprime a resposta
 bridge status [--json]
 bridge usage [--range dia|semana|mes|ano] [--anchor AAAA-MM-DD] [--json]  # consumo, custo estimado e limites em tabela de texto
 bridge usage --de AAAA-MM-DD --ate AAAA-MM-DD [--json]    # período personalizado (até 366 dias)
@@ -1739,6 +1890,49 @@ sendo retomado, o `bridge` morre junto com o PTY e a frase "Retomando a
 conversa…" (ou o `--json`) pode não aparecer. O retorno visível é o painel
 virando o agente; de outro painel (`bridge resume <paneId>`) a saída sai
 normal.
+
+**Escolher o agente.** `--agent` no `bridge new` e no `bridge task new` aceita
+`claude` (o padrão) ou `antigravity`; `agy` vale como apelido de
+`antigravity`. Quem valida o nome é o core: um agente desconhecido, ou
+`antigravity` sem `agy` instalado, responde com erro e não cria sessão
+nenhuma.
+
+**Pedir a opinião do outro agente.** O `bridge ask` é uma segunda opinião ao
+vivo: de dentro de uma sessão do Claude Code, `bridge ask --agent antigravity
+"revise o diff em C:\caminho\do\repo"` entrega o pedido ao Antigravity e
+imprime a resposta final dele; de dentro de uma sessão do Antigravity,
+`--agent claude` faz o inverso. Como funciona:
+
+1. ele procura, no mesmo workspace, o **painel do revisor** que um `ask`
+   anterior abriu (uma sessão marcada `bridge-ask`, daquele agente, parada ou
+   terminada) e o reaproveita; senão, divide o painel de quem chamou
+   (`--split v|h`, `v` por padrão) e sobe o agente ali. `--new` força um novo,
+   `--workspace <nome|id>` escolhe outro workspace, e `--session <id>` (ou um
+   id `sess_…` na frente) mira o pedido numa sessão específica. Sem sessão
+   explícita, ele nunca digita num painel que você mesmo abriu, nem num
+   shell; um `--session` explícito é usado como veio (qualquer sessão de
+   agente, ou um shell com um agente rodando dentro);
+2. num painel recém-aberto, espera a TUI desenhar o primeiro byte e depois a
+   tela ficar quieta por 1,5 s (teto de 30 s) — o `agy` leva segundos para
+   subir, e digitar antes perde o pedido;
+3. manda o pedido como um roteiro de um passo (`POST
+   /api/sessions/:id/script`), digitado no PTY, e espera o turno acabar
+   (`done` ou `idle`; `stuck`, ou a sessão encerrando, é erro);
+4. imprime a resposta, lida do transcript do agente
+   (`GET /api/sessions/:id/reply`), com as quebras de linha e o espaçamento
+   preservados — um diff ou uma tabela continuam legíveis — e `--json` devolve
+   a resposta crua. Cada linha passa pelo mesmo sanitizador da saída de tela do
+   resto da CLI, porque é texto de outro modelo chegando ao seu terminal.
+
+O pedido é uma linha só (uma quebra seria um Enter na TUI) e um `!` no começo
+ganha um espaço na frente, para o Claude Code não ler o pedido como comando de
+shell. `Ctrl+C` cancela o roteiro no core, para o próximo `ask` àquele painel
+não responder `409`. A skill **`bridge-peer-review`**, que o Bridge grava nos
+dois agentes (ver "O Antigravity ao lado do Claude Code"), ensina cada um a
+chamar o outro em linguagem natural — "pede pro Antigravity revisar isto" — e,
+por padrão, a fazer isso oculto (`agy -p` / `claude -p`, só leitura, sem
+painel); o `bridge ask` é para quando você quer o outro agente num painel do
+seu lado.
 
 **Uso pela linha de comando.** `bridge usage` imprime o mesmo relatório do
 painel em texto: totais (entrada, saída, cache com a repartição
@@ -1903,6 +2097,14 @@ instância antiga, ou mude a porta em `%APPDATA%\bridge\config.json`
 Claude Code e o filho herdou os marcadores de sessão-filha — ver o aviso do
 smoke real abaixo. O Bridge já remove esses marcadores; se persistir, confira se
 a sessão está mesmo com o `statusLine` do Bridge no `settings.json` dela.
+
+**O Antigravity abre, mas o anel da sidebar nunca muda.** O estado vem dos
+hooks do `~/.gemini/config/hooks.json`. Confira se o arquivo tem a chave
+`bridge` e se o `bridge-hook.cmd` está ao lado dele; o Bridge regrava os dois
+na próxima vez que uma sessão do Antigravity é lançada (e na subida do core, se
+o `agy` estiver instalado). Se o `hooks.json` estava ilegível, o original está
+em `hooks.json.bridge-bak` e o log do core tem um aviso. Um `agy` aberto fora de
+um terminal do Bridge nunca reporta, de propósito: não há `BRIDGE_SESSION`.
 
 ## Avisos do smoke real (03/09/2026)
 

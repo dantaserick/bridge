@@ -5,9 +5,11 @@ import type { Core, KillSessionsResult } from '../core.js';
 import {
   InvalidTaskNameError,
   KillFailedError,
+  NotAgentSessionError,
   NotWorktreeError,
   PaneBusyError,
   PaneNotFoundError,
+  ScriptRunningError,
   SessionLaunchError,
   TabAdoptError,
   WorkspaceNotFoundError,
@@ -18,6 +20,7 @@ import { LauncherPaneQueuedError, LauncherQueueFullError } from '../launcher.js'
 import type { Session, Workspace } from '../model.js';
 import { loadKeybindingsWithProblems } from '../keybindings.js';
 import type { RecapFailure } from '../recap.js';
+import { resolveScript } from '../scriptRunner.js';
 import { isValidTimeZone } from '../usage/aggregate.js';
 import { RESCAN_COOLDOWN_MS } from '../usage/index.js';
 import { sanitizeDisplay, t } from '@bridge/shared';
@@ -37,6 +40,7 @@ import {
   ratioSchema,
   repoTrustSchema,
   resizeSchema,
+  scriptSchema,
   worktreeBaseSchema,
   workspacePatchSchema,
   sessionSchema,
@@ -250,6 +254,9 @@ export function registerRoutes(app: FastifyInstance, core: Core): void {
           cwd: parsed.cwd,
           name: parsed.name,
           environment: parsed.environment,
+          // Achado do cenário 9 do e2e: com o agente na mesma chamada, o painel
+          // nasce reservado e nenhuma restauração aberta põe um shell nele.
+          agent: parsed.agent,
         });
         reply.code(201).send(result);
       });
@@ -462,6 +469,12 @@ export function registerRoutes(app: FastifyInstance, core: Core): void {
           const { id } = req.params;
           const parsed = parseBody(tabSchema, req.body, reply, core.language());
           if (!parsed) return;
+          // Sem isto o `layout.createTab` gravava aba (e painel) órfã de um
+          // workspace que não existe e devolvia 201: 404 `workspace-not-found`.
+          if (!core.deps.db.workspaces.get(id)) {
+            reply.code(404).send({ error: t(core.language(), 'core.erro.workspaceNaoEncontrado'), code: 'workspace-not-found' });
+            return;
+          }
 
           const result = core.deps.layout.createTab(id);
           reply.code(201).send(result);
@@ -545,6 +558,15 @@ export function registerRoutes(app: FastifyInstance, core: Core): void {
         const { id } = req.params;
         const session = core.deps.sessions.byPane(id);
         if (session) await core.killSession(session.id);
+        // Painel com agente ENFILEIRADO: o pedido sai da fila junto (é o caso
+        // que o `Launcher.cancel` nasceu pra atender). Sem isto o pendente
+        // ficava lá, saía na vez dele pra um painel que não existe mais e
+        // virava `lastError` na sidebar — um recado sobre algo que o dono
+        // acabou de fechar de propósito. O que já está EM VOO segue: não há
+        // como desfazer um `available()` no meio, e o 404 dele é o certo.
+        for (const pending of core.deps.launcher.pending()) {
+          if (pending.paneId === id) core.deps.launcher.cancel(pending.id);
+        }
         core.deps.layout.removePane(id);
         reply.send({});
       });
@@ -671,6 +693,9 @@ export function registerRoutes(app: FastifyInstance, core: Core): void {
           rows: parsed.rows,
           initialCommand: parsed.initialCommand,
           resume: parsed.resume,
+          // Vai DENTRO do `input`: é ele que a fila retém e o escalonador
+          // entrega ao `createSession` quando solta o lançamento.
+          tag: parsed.tag,
         };
         try {
           /**
@@ -755,10 +780,72 @@ export function registerRoutes(app: FastifyInstance, core: Core): void {
           const parsed = parseBody(inputSchema, req.body, reply, core.language());
           if (!parsed) return;
           if (!sessionOr404(core, req.params.id, reply)) return;
+          // O dono digitou: apaga a pergunta pendente.
+          core.deps.noteUserInput(req.params.id, parsed.data);
           core.deps.pty.write(req.params.id, parsed.data);
           reply.send({});
         },
       );
+
+      /**
+       * O ROTEIRO desta sessão — é por aqui que o `bridge ask` manda o pedido,
+       * como roteiro de um passo.
+       *
+       * Fica ao lado do `/input` porque é a mesma coisa em escala: o core
+       * digita no PTY do agente. A diferença é que aqui ele digita uma lista,
+       * esperando o `done` do agente entre um prompt e o seguinte — e por isso
+       * a resposta é 202 (aceito, vai acontecer ao longo dos próximos minutos)
+       * e não 200: quando ela chega, o roteiro mal começou.
+       *
+       * O andamento sai pelo `/ws` (`script.step`, `script.finished`), que é
+       * por onde o `bridge ask` acompanha.
+       */
+      api.post('/sessions/:id/script', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+        const session = sessionOr404(core, req.params.id, reply);
+        if (!session) return;
+        const parsed = parseBody(scriptSchema, req.body, reply, core.language());
+        if (!parsed) return;
+
+        // Shell HOSPEDEIRO passa: tem um Claude Code dentro dele mandando
+        // hook, que é exatamente o `done` que cada passo espera. Shell puro,
+        // não — ali o `waitFor` esperaria por um agente que não existe.
+        if (session.kind !== 'agent' && !session.hosted) {
+          const err = new NotAgentSessionError(req.params.id);
+          reply.code(422).send({ error: errorMessage(err, core.language()), code: err.code });
+          return;
+        }
+
+        const script = resolveScript(parsed);
+        try {
+          core.deps.scriptRunner.start(req.params.id, script);
+        } catch (err) {
+          if (!(err instanceof ScriptRunningError)) throw err;
+          reply.code(409).send({ error: errorMessage(err, core.language()), code: err.code });
+          return;
+        }
+        reply.code(202).send({ total: script.steps.length });
+      });
+
+      /**
+       * Onde o roteiro está. Sessão sem roteiro (ou que nem existe) responde
+       * `{ running: false, index: 0, total: 0 }` em vez de 404: "não há
+       * roteiro nenhum aqui" é a resposta VERDADEIRA pras duas perguntas, e é
+       * o que a UI desenha ao reabrir um painel qualquer.
+       */
+      api.get('/sessions/:id/script', async (req: FastifyRequest<{ Params: { id: string } }>) =>
+        core.deps.scriptRunner.status(req.params.id),
+      );
+
+      /**
+       * Cancela. 204 SEMPRE — inclusive quando não havia roteiro nenhum: quem
+       * chama quer a sessão sem roteiro, e ela já está assim. O que já foi
+       * digitado fica no terminal: o roteiro não desfaz
+       * nada, só para de digitar.
+       */
+      api.delete('/sessions/:id/script', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+        core.deps.scriptRunner.cancel(req.params.id);
+        reply.code(204).send();
+      });
 
       api.post(
         '/sessions/:id/resize',
@@ -802,6 +889,26 @@ export function registerRoutes(app: FastifyInstance, core: Core): void {
           return;
         }
         reply.send({ text: result.text });
+      });
+
+      /**
+       * A última fala do agente desta sessão,
+       * pro `bridge ask` imprimir depois que o roteiro de 1 passo chega em
+       * `done`. `text: null` (e não erro) quando não há transcript legível: a
+       * sessão existe, só não tem o que mostrar ainda. O texto sai com a
+       * FORMA: quebra de linha, linha em branco e recuo de um diff
+       * ou bloco de código ficam; escape e controle já saíram linha a linha.
+       * A CLI sanitiza de novo antes do terminal (não confia no core).
+       */
+      api.get('/sessions/:id/reply', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+        const session = sessionOr404(core, req.params.id, reply);
+        if (!session) return;
+        reply.send({
+          sessionId: session.id,
+          agent: session.agent ?? session.hosted?.agent ?? null,
+          state: session.state,
+          text: (await core.lastAssistantText(session, { shape: true })) ?? null,
+        });
       });
 
       /**
@@ -939,9 +1046,21 @@ export function registerRoutes(app: FastifyInstance, core: Core): void {
       api.get(
         '/usage',
         async (
-          req: FastifyRequest<{ Querystring: { range?: string; tz?: string; anchor?: string; from?: string; to?: string } }>,
+          req: FastifyRequest<{
+            Querystring: { range?: string; tz?: string; anchor?: string; from?: string; to?: string; agent?: string };
+          }>,
           reply: FastifyReply,
         ) => {
+          // 0.22.0 — `?agent=claude|antigravity`; ausente é o Claude, o
+          // relatório de sempre. Outro valor é 400, nunca o Claude calado.
+          const agent = req.query?.agent ?? 'claude';
+          if (agent !== 'claude' && agent !== 'antigravity') {
+            reply.code(400).send({
+              error: t(core.language(), 'core.erro.invalidAgent', { agente: sanitizeDisplay(agent, ECHO_MAX) }),
+              code: 'invalid-agent',
+            });
+            return;
+          }
           const rawRange = req.query?.range ?? 'day';
           if (!(USAGE_RANGES as readonly string[]).includes(rawRange)) {
             reply
@@ -984,7 +1103,7 @@ export function registerRoutes(app: FastifyInstance, core: Core): void {
           // período debaixo do pedido.
           const p = resolved.period;
           const query = p.range === 'custom' ? { range: p.range, from: p.from, to: p.to } : { range: p.range, anchor: p.anchor };
-          reply.send(core.deps.usage.report(query, { tz: tz || undefined }));
+          reply.send(core.deps.usage.report(query, { tz: tz || undefined, agent }));
         },
       );
 
@@ -999,6 +1118,22 @@ export function registerRoutes(app: FastifyInstance, core: Core): void {
        * exibir", não duas barras zeradas.
        */
       api.get('/usage/limits', async () => ({ limits: core.deps.usage.limits() }));
+
+      /**
+       * Pede uma leitura nova dos limites do Antigravity (0.22.0) — o painel
+       * de uso abrindo a visão do `agy`. Responde 202 na hora: o `/usage`
+       * leva ~1 s e o resultado chega pelo `usage.changed { limits }`. O
+       * leitor ignora o pedido se a última leitura tem menos de 60 s e
+       * reaproveita a que estiver em voo, então martelar a rota não vira spawn.
+       */
+      api.post('/usage/limits/refresh', async (_req: FastifyRequest, reply: FastifyReply) => {
+        if (!core.deps.agyInstalled()) {
+          reply.code(404).send({ error: t(core.language(), 'core.erro.agyNotInstalled'), code: 'agy-not-installed' });
+          return;
+        }
+        void core.deps.agyLimits.read(false);
+        reply.code(202).send({});
+      });
 
       /**
        * Relê TODOS os transcripts do zero (botão "Reler transcripts").

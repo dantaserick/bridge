@@ -1,4 +1,4 @@
-import type { UsageReport, UsageScanProgress } from '@bridge/shared';
+import type { UsageAgent, UsageLimitWindow, UsageReport, UsageScanProgress } from '@bridge/shared';
 import { useEffect, useRef } from 'react';
 import { useLang, useT } from '../i18n.js';
 import {
@@ -21,6 +21,7 @@ import {
   type UsagePeriod,
 } from '../usageModel.js';
 import { CloseIcon } from './icons.js';
+import { AgentToggle } from './usage/AgentToggle.js';
 import { DayChart } from './usage/DayChart.js';
 import { LimitCards } from './usage/LimitCard.js';
 import { PeriodNav } from './usage/PeriodNav.js';
@@ -51,6 +52,19 @@ interface Props {
   onClose: () => void;
   /** Injetado pra frase de reset não depender de `Date.now` no teste. */
   now?: number;
+  /**
+   * De qual agente o painel fala. O relatório pedido já é desse
+   * agente (`?agent=`); o seletor só aparece com `showAgents`.
+   */
+  agent?: UsageAgent;
+  onAgentChange?: (agent: UsageAgent) => void;
+  showAgents?: boolean;
+  /**
+   * As janelas VIVAS (as da sidebar). O refresh de limites do `agy` chega por
+   * `usage.changed` sem tocar dia nenhum, e o `report.limits` ficaria velho.
+   * Ausente = as do relatório.
+   */
+  limits?: readonly UsageLimitWindow[];
 }
 
 /**
@@ -75,6 +89,10 @@ export function UsagePanel({
   rescanResult,
   onClose,
   now = Date.now(),
+  agent = 'claude',
+  onAgentChange,
+  showAgents = false,
+  limits,
 }: Props): JSX.Element {
   const { t, lang } = useT();
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -122,6 +140,7 @@ export function UsagePanel({
           <span>{t('uso.painel.titulo')}</span>
           <span className="dim">{note}</span>
           <span className="pane-spacer" />
+          {showAgents && onAgentChange && <AgentToggle agent={agent} onChange={onAgentChange} />}
           <PeriodNav period={period} today={today} onChange={onPeriodChange} />
           <RangeToggle range={period.range} onChange={(range) => onPeriodChange(switchRange(period, range, today))} />
           <button
@@ -148,7 +167,7 @@ export function UsagePanel({
             />
           )}
           {report !== undefined && !empty && (
-            <Content report={report} showCost={showCost} now={now} />
+            <Content report={report} showCost={showCost} now={now} limits={limits ?? report.limits} />
           )}
         </div>
       </div>
@@ -183,7 +202,8 @@ function EmptyState({
   return (
     <div className="usage-empty">
       <div className="usage-empty-title">
-        {lendo ?? state.title} {lendo === undefined && <span className="mono">{state.home}</span>}
+        {lendo ?? state.title}{' '}
+        {lendo === undefined && !state.homeInTitle && <span className="mono">{state.home}</span>}
       </div>
       <div className="usage-empty-hint">
         {lendo === undefined ? state.hint : t('uso.painel.lendoDe', { home: state.home })}
@@ -213,14 +233,27 @@ function EmptyState({
   );
 }
 
-function Content({ report, showCost, now }: { report: UsageReport; showCost: boolean; now: number }): JSX.Element {
+function Content({
+  report,
+  showCost,
+  now,
+  limits,
+}: {
+  report: UsageReport;
+  showCost: boolean;
+  now: number;
+  limits: readonly UsageLimitWindow[];
+}): JSX.Element {
   const { t, lang } = useT();
+  // O `agy` não tem preço: o gráfico conta tokens e o rodapé não fala de custo
+  // estimado. O cartão e a coluna de custo ficam, com `—` (`reportCost`).
+  const agy = report.agent === 'antigravity';
   const unpriced = unpricedModels(report, lang);
   const warning = pricingWarningTitle(unpriced, lang);
   const ressalva = scanCaveat(report.scanning, lang);
   return (
     <>
-      <LimitCards limits={report.limits} now={now} />
+      <LimitCards limits={limits} now={now} agent={agy ? 'antigravity' : 'claude'} />
       {/*
         ANTES dos cartões de total, e não depois das tabelas: é uma ressalva
         sobre os números que vêm em seguida, e ler a ressalva depois de já ter
@@ -235,11 +268,12 @@ function Content({ report, showCost, now }: { report: UsageReport; showCost: boo
       {/* Sem custo, o gráfico conta TOKENS por dia: a estrutura serve pras
           duas métricas, e um dashboard sem série temporal perde a pergunta
           "quando isso aconteceu?". */}
-      <DayChart report={report} metric={showCost ? 'cost' : 'tokens'} />
+      <DayChart report={report} metric={showCost && !agy ? 'cost' : 'tokens'} />
       <div className="usage-tables">
         <UsageTable
-          model={modelTable(report, lang)}
+          model={modelTable(report, lang, limits, now)}
           variant="model"
+          quota={agy}
           title={t('uso.painel.tabela.porModelo')}
           keyHeader={t('uso.painel.tabela.modelo')}
           showCost={showCost}
@@ -288,7 +322,7 @@ function Content({ report, showCost, now }: { report: UsageReport; showCost: boo
           estimado" × "Estimated cost" — e destacar meia expressão deixaria o
           destaque na palavra errada num dos dois.
         */}
-        {showCost && (
+        {showCost && !agy && (
           <>
             {' '}
             <strong>{t('uso.cartao.custo')}</strong> {usageFootnoteCost(lang)}{' '}

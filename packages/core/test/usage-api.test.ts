@@ -6,9 +6,11 @@
  * A raiz dos transcripts é SEMPRE uma pasta temporária passada por
  * `claudeHome`: nenhum teste lê o `~/.claude` de quem roda a suíte.
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { t, type UsageLimitWindow } from '@bridge/shared';
+import { quotaFromPayload } from '../src/quota.js';
 import { tmpDir } from './tmp.js';
 import { createCore } from '../src/core.js';
 import type { Core } from '../src/core.js';
@@ -715,5 +717,85 @@ describe('transcript reescrito por fora', () => {
     // O número não piora: a reconstrução em cooldown vira aviso no log, e o
     // dono tem o botão "Reler transcrições" quando quiser forçar.
     expect(core.deps.usage.report('month', hoje).totals.input).toBe(depoisDaPrimeira);
+  });
+});
+
+describe('POST /api/usage/limits/refresh (limites do Antigravity)', () => {
+  const FIXTURE = readFileSync(join(__dirname, 'fixtures', 'agy-usage.json'), 'utf8');
+
+  async function coreAgy(run: () => Promise<string>, bin = join(tmp(), 'agy.exe')): Promise<Core> {
+    // Caminho absoluto = "instalado"; o `run` falso garante que nada é executado.
+    return createCore({
+      profileDir: tmp(),
+      dbPath: ':memory:',
+      port: 0,
+      token: 'T',
+      claudeHome: tmp(),
+      agyBin: () => bin,
+      agyUsageRun: run,
+    });
+  }
+
+  it('com agy: 202 e usage.changed com as janelas agy:, sem apagar as do Claude', async () => {
+    core = await coreAgy(async () => FIXTURE);
+    core.deps.usage.noteLimits(quotaFromPayload({ rate_limits: { five_hour: { used_percentage: 10 } } }, Date.now()));
+    const eventos: UsageLimitWindow[][] = [];
+    core.deps.bus.on((e) => {
+      if (e.type === 'usage.changed' && e.limits) eventos.push(e.limits);
+    });
+    const res = await core.app.inject({ method: 'POST', url: '/api/usage/limits/refresh', headers: AUTH });
+    expect(res.statusCode).toBe(202);
+    expect(res.json()).toEqual({});
+    // A foto do Claude logo acima abriu a janela de 1/s do `emitLimits` (BU-14):
+    // a do agy sai ATRASADA, pelo `onLimits`, perto de 1 s depois.
+    await vi.waitFor(() => expect(eventos.length).toBeGreaterThan(0), { timeout: 5000 });
+    const janelas = eventos.at(-1)!.map((w) => w.window);
+    expect(janelas.filter((w) => w.startsWith('agy:'))).toHaveLength(5);
+    expect(janelas).toContain('five_hour');
+    const limits = (await core.app.inject({ method: 'GET', url: '/api/usage/limits', headers: AUTH })).json().limits as UsageLimitWindow[];
+    expect(limits.map((w) => w.window)).toEqual(janelas);
+  });
+
+  // O `bridge usage` (Claude, sem `?agent`) imprimia as
+  // janelas `agy:` como "5h"/"semana" embaixo das do Claude.
+  it('GET /api/usage traz em `limits` só as janelas do agente pedido', async () => {
+    core = await coreAgy(async () => FIXTURE);
+    const agora = Date.now();
+    core.deps.usage.noteLimits(quotaFromPayload({ rate_limits: { five_hour: { used_percentage: 10 } } }, agora));
+    core.deps.usage.noteAgyLimits([
+      { window: 'agy:gemini-5h', label: '5h', usedPct: 20, seenAt: agora, agent: 'antigravity', group: 'Gemini Models' },
+    ]);
+    const claude = (await core.app.inject({ method: 'GET', url: '/api/usage', headers: AUTH })).json() as UsageReport;
+    expect(claude.limits.map((w) => w.window)).toEqual(['five_hour']);
+    const agy = (await core.app.inject({ method: 'GET', url: '/api/usage?agent=antigravity', headers: AUTH })).json() as UsageReport;
+    expect(agy.limits.map((w) => w.window)).toEqual(['agy:gemini-5h']);
+    // O `/api/usage/limits` (a faixa da sidebar) segue com as duas fontes.
+    const todas = (await core.app.inject({ method: 'GET', url: '/api/usage/limits', headers: AUTH })).json().limits as UsageLimitWindow[];
+    expect(todas.map((w) => w.window)).toEqual(['five_hour', 'agy:gemini-5h']);
+  });
+
+  it('agy falhando: 202, nenhum evento e o snapshot fica', async () => {
+    core = await coreAgy(async () => {
+      throw new Error('deslogado');
+    });
+    core.deps.usage.noteLimits(quotaFromPayload({ rate_limits: { five_hour: { used_percentage: 10 } } }, Date.now()));
+    const res = await core.app.inject({ method: 'POST', url: '/api/usage/limits/refresh', headers: AUTH });
+    expect(res.statusCode).toBe(202);
+    await new Promise((r) => setTimeout(r, 20));
+    const limits = (await core.app.inject({ method: 'GET', url: '/api/usage/limits', headers: AUTH })).json().limits as UsageLimitWindow[];
+    expect(limits.map((w) => w.window)).toEqual(['five_hour']);
+  });
+
+  it('sem agy instalado: 404 agy-not-installed', async () => {
+    let chamadas = 0;
+    core = await coreAgy(async () => {
+      chamadas += 1;
+      return FIXTURE;
+    }, 'agy.cmd');
+    const res = await core.app.inject({ method: 'POST', url: '/api/usage/limits/refresh', headers: AUTH });
+    expect(res.statusCode).toBe(404);
+    expect(res.json().code).toBe('agy-not-installed');
+    expect(res.json().error).toBe(t('pt-BR', 'core.erro.agyNotInstalled'));
+    expect(chamadas).toBe(0);
   });
 });

@@ -65,6 +65,13 @@ describe('taskRequestBody', () => {
     expect(taskRequestBody(draft())).toEqual({ repoId: 'repo-1', name: 'Feat Mailbox', base: 'main', agent: 'claude' });
   });
 
+  it('o agente escolhido no seletor vai no corpo; sem escolha, Claude Code', () => {
+    expect(taskRequestBody(draft({ agentId: 'antigravity' })).agent).toBe('antigravity');
+    expect(taskRequestBody(draft({ agentId: 'claude' })).agent).toBe('claude');
+    // Desmarcado, o seletor não importa: nenhum agente sobe.
+    expect(taskRequestBody(draft({ agent: false, agentId: 'antigravity' })).agent).toBeUndefined();
+  });
+
   it('sem "Subir Claude Code" o campo `agent` some do corpo', () => {
     expect(taskRequestBody(draft({ agent: false })).agent).toBeUndefined();
   });
@@ -145,6 +152,13 @@ describe('submitTask', () => {
 
     expect(result.created.workspace.id).toBe('ws-1');
     expect(result.warning).toBe('Tarefa criada, mas o Claude não subiu — abra com Ctrl+Shift+C');
+  });
+
+  it('o aviso de "não subiu" nomeia o agente escolhido', async () => {
+    const { api } = fakeApi({ workspace, tab, pane });
+    expect((await submitTask(api, draft({ agentId: 'antigravity' }), PT)).warning).toBe(
+      'Tarefa criada, mas o Antigravity não subiu — abra com Ctrl+Shift+A',
+    );
   });
 
   it('sem pedir agente, sessão ausente é o esperado — nada de aviso', async () => {

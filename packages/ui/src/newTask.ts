@@ -5,7 +5,7 @@
  * DOM, e é onde mora a única cópia dessas decisões.
  */
 import { normalizeTaskName } from '@bridge/shared';
-import type { Language, Pane, Session, Tab, Workspace } from '@bridge/shared';
+import type { AgentId, Language, Pane, Session, Tab, Workspace } from '@bridge/shared';
 import { ApiError } from './api.js';
 import { tUi } from './i18n.js';
 
@@ -32,16 +32,26 @@ export interface TaskDraft {
   repoPath?: string;
   name: string;
   base: string;
-  /** "Subir Claude Code" — marcado por padrão. */
+  /** "Subir um agente" — marcado por padrão. */
   agent: boolean;
+  /**
+   * Qual agente sobe quando `agent` está marcado (seletor "Agente").
+   * Ausente = Claude Code, o padrão de sempre — e o que mantém
+   * quem monta o rascunho sem o seletor (testes, chamadas antigas) igual.
+   */
+  agentId?: TaskAgentId;
 }
+
+/** Os agentes que o seletor oferece — os que têm adaptador de verdade. */
+export type TaskAgentId = Extract<AgentId, 'claude' | 'antigravity'>;
+export const TASK_AGENTS: readonly TaskAgentId[] = ['claude', 'antigravity'];
 
 export interface TaskBody {
   repoId?: string;
   repoPath?: string;
   name: string;
   base?: string;
-  agent?: 'claude';
+  agent?: TaskAgentId;
 }
 
 /**
@@ -73,7 +83,7 @@ export function taskRequestBody(draft: TaskDraft): TaskBody {
   if ((draft.repoId ?? '') !== '') body.repoId = draft.repoId;
   else if ((draft.repoPath ?? '').trim() !== '') body.repoPath = draft.repoPath?.trim();
   if (draft.base.trim() !== '') body.base = draft.base.trim();
-  if (draft.agent) body.agent = 'claude';
+  if (draft.agent) body.agent = draft.agentId ?? 'claude';
   return body;
 }
 
@@ -100,13 +110,15 @@ export interface CreatedTask {
 
 /**
  * O aviso que sobra depois de criar. O core NÃO desfaz a tarefa quando o
- * Claude não sobe: ele devolve 201 sem `session` e loga o problema. Então a
+ * agente não sobe: ele devolve 201 sem `session` e loga o problema. Então a
  * tarefa existe (worktree, branch, workspace) e o que falta é só o agente —
  * some no rodapé, não um erro que sugira tentar de novo e criar tudo em dobro.
  */
 export function taskWarning(draft: TaskDraft, created: CreatedTask, lang: Language): string | undefined {
   if (!draft.agent || created.session) return undefined;
-  return tUi(lang, 'dialog.task.aviso.claudeNaoSubiu');
+  // O aviso nomeia o agente escolhido e o atalho DELE — mandar quem pediu
+  // Antigravity apertar o Ctrl+Shift+C subiria o agente errado.
+  return tUi(lang, draft.agentId === 'antigravity' ? 'dialog.task.aviso.antigravityNaoSubiu' : 'dialog.task.aviso.claudeNaoSubiu');
 }
 
 /** `api` do diálogo, só o que ele usa (evita arrastar `actions.ts` pra cá). */

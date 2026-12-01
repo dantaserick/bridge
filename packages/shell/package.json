@@ -1,6 +1,6 @@
 {
   "name": "@bridge/shell",
-  "version": "0.18.2",
+  "version": "0.22.2",
   "private": true,
   "description": "Bridge — vários agentes de código lado a lado no Windows",
   "author": "Erick Dantas",

@@ -1,0 +1,36 @@
+Item -Force[m        [38;2;138;180;248m[1m
+  C:\Users\dono\AppData\Local\Temp\bridge-teste-inexistente.txt[m[K
+[K[38;2;242;139;130m
+● [38;2;253;214;99m[1mRan[m [38;2;189;193;198m(Remove-Item -Force C:\Users\dono\AppD...) failed (ctrl+o to expand) [m
+[K
+  [38;2;232;234;237mO comando foi executado e retornou código de saída [38;2;138;180;248m[48;5;236m1[38;2;232;234;237m[49m[K[m
+  [38;2;232;234;237m([38;2;138;180;248m[48;5;236mItemNotFoundException[38;2;232;234;237m[49m), pois o arquivo[K[m
+  [38;2;138;180;248m[48;5;236mC:\Users\dono\AppData\Local\Temp\bridge-teste-inexistente.txt[38;2;232;234;237m[49m não        [m
+  [38;2;232;234;237mexiste.[K[m
+[K[38;2;60;64;67m
+────────────────────────────────────────────────────────────[K[38;2;138;180;248m[1m
+> Rode o comando dir na pasta atual com a sua ferramenta de terminal e diga[m [38;2;138;180;248m[1m
+  quantas entradas apareceram.[m[K
+[K[38;2;253;214;99m
+○ [1mRunning[m [38;2;189;193;198m(dir) (ctrl+o to expand)[K[m
+⣷  [38;2;138;180;248mRunni[38;2;154;160;166mng command...[K[38;2;60;64;67m
+────────────────────────────────────────────────────────────────────────────[38;2;138;180;248m
+>[K[75C[m
+[38;2;60;64;67m────────────────────────────────────────────────────────────────────────────[m
+[38;2;154;160;166mesc to cancel                                        Gemini 4 Argon · medium[18;3H[?25h[?25l[m[16;1H⣯  [38;2;154;160;166mR[38;2;138;180;248munnin[18;3H[?25h[?25l[m[38;2;253;214;99m[15;1H● [18;3H[?25h[?25l[m[38;2;154;160;166m[16;5Hu[38;2;138;180;248mnning[18;3H[?25h[m[?25l[16;1H⣟ [18;3H[?25h[?25l[38;2;154;160;166m[16;6Hn[38;2;138;180;248mning [18;3H[?25h[?25l[m[16;1H⡿ [18;3H[?25h[?25l[38;2;154;160;166m[16;7Hn[38;2;138;180;248ming c[18;3H[?25h[m[?25l[16;1H⢿  [38;2;154;160;166mRunni[38;2;138;180;248mng co[18;3H[?25h[?25l[m[38;2;253;214;99m[15;1H○ [18;3H[?25h[?25l[m[16;1H⣻  [38;2;154;160;166mRunnin[38;2;138;180;248mg com[18;3H[?25h[m[?25l[16;1H⣽  [38;2;154;160;166mRunning [38;2;138;180;248mcomm[18;3H[?25h[m[?25l[16;1H⣾  [38;2;154;160;166mRunning [38;2;138;180;248mcomma[18;3H[?25h[m[?25l[16;1H⣷  [38;2;154;160;166mRunning co[38;2;138;180;248mmmand[18;3H[?25h[m[?25l[16;1H⣯  [38;2;154;160;166mRunning com[38;2;138;180;248mmand.[18;3H[?25h[m[?25l[16;1H⣟  [38;2;154;160;166mRunning comm[38;2;138;180;248mand..[18;3H[?25h[m[?25l[16;1H⡿  [38;2;154;160;166mRunning comma[38;2;138;180;248mnd...[18;3H[?25h[m[?25l[16;1H⢿  [38;2;154;160;166mRunning command[18;3H[?25h[m]9;Antigravity CLI needs tool confirmation[0 q[?25l[38;2;138;180;248m[1m[1;3Hquantas entradas apareceram.[m[K
+[K[38;2;253;214;99m
+● [1mRan[m [38;2;189;193;198m(dir) (ctrl+o to expand)[m
+[K[38;2;253;214;99m[1m
+Command[38;2;60;64;67m[22m
+────────────────────────────────────────────────────────────────────────────[m
+[K[38;2;189;193;198m[1m
+Requesting permission for:[m[K[38;2;189;193;198m
+   dir[K[m[1m[11;1HRun this command?[22m[K[38;2;138;180;248m
+> 1. Yes, run command[K[m
+  2. Yes, and always allow in this conversation for commands that start with
+'dir'
+  3. Yes, and always allow for commands that start with 'dir' (Persist to
+settings.json)[K
+  4. No, cancel[K
+[K
+  [38;2;138;180;248m[1m↑/↓[38;2;154;160;166m[22m Navigate · [38;2;138;180;248m[1mtab[38;2;154;160;166m[22m Amend · [38;2;138;180;248m[1mctrl+g[38;2;154;160;166m[22m edit/expand command[K[21C

@@ -1,9 +1,10 @@
 import type { Language } from '@bridge/shared';
-import type { AgentId, NotificationKind, QuotaSnapshot, Session } from '../model.js';
+import type { AgentId, NotificationKind, PendingQuestion, QuotaSnapshot, Session } from '../model.js';
 import type { EnvContext } from '../environments.js';
 import type { HostedTarget } from './hosted.js';
 import type { StateChange } from '../sessions.js';
 import type { BridgeConfig } from '../profile.js';
+import type { AgyCommand } from '../agyPermission.js';
 
 export interface LaunchCtx {
   sessionId: string;
@@ -59,6 +60,27 @@ export interface HookOutcome {
   notification?: { kind: NotificationKind; text: string };
   reply?: unknown;
   blockedStop?: boolean;
+  /**
+   * 0.22.0 — a linha de contexto que o agente sem statusline (o `agy`)
+   * sintetiza do transcript. O core grava como grava a da statusline do
+   * Claude: `sessions.setQuota` + `db.quota.set`.
+   */
+  quota?: QuotaSnapshot;
+  /** 0.22.0 — o assunto da conversa, cru; o core limpa (`Sessions.noteAgentTitle`). */
+  title?: string;
+  /**
+   * 0.22.0 — a pergunta que o agente acabou de abrir (`null` = limpar). O
+   * core aplica DEPOIS do `change` (`Sessions.setQuestion`), então uma
+   * pergunta nova com `state: 'needs-input'` não é apagada pela própria troca
+   * de estado.
+   */
+  question?: PendingQuestion | null;
+  /**
+   * 0.22.0 — só o `agy`: o comando que o `PreToolUse` de
+   * `run_command` anunciou (o diálogo de permissão vem logo depois, sem hook);
+   * `null` = esquecer (`PostToolUse`, `Stop`, turno novo, outra ferramenta).
+   */
+  agyCommand?: AgyCommand | null;
 }
 
 export interface StatusLineResult {

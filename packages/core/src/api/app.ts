@@ -80,7 +80,11 @@ export function registerApp(app: FastifyInstance, core: Core): void {
   const uiDir = core.deps.uiDir;
   registerJsonParser(app);
   app.register(fastifyWebsocket, { options: { maxPayload: WS_MAX_PAYLOAD } });
-  registerAuth(app, core.deps.token, uiDir !== undefined, core.language);
+  // Dev server do Vite na frente: `dev:core` (sem UI própria, par do `dev:ui`)
+  // ou `dev:app` (`BRIDGE_DEV=1`, herdado do shell). O app instalado não tem
+  // nenhum dos dois, e lá só a origem do próprio core passa.
+  const devUi = uiDir === undefined || process.env.BRIDGE_DEV === '1';
+  registerAuth(app, core.deps.token, uiDir !== undefined, core.language, core.deps.boundPort, devUi);
   registerRoutes(app, core);
   registerHooks(app, core);
   registerWs(app, core);

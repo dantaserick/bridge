@@ -100,10 +100,18 @@ export interface UiState {
    * `undefined` antes do primeiro `hello`, ou em core que nao manda o campo.
    */
   instanceAclApplied?: boolean;
+  /** Versão do core em pé, do `hello`; `undefined` antes dele ou em core que não manda. */
+  version?: string;
 }
 
 export type UiAction =
   | { type: 'hello'; state: HelloState }
+  /**
+   * Resposta do `GET /api/state` + os eventos de sessão que chegaram pelo WS
+   * enquanto ele estava em voo (ver `reduceSnapshot`). O `hello` do `/ws` não
+   * passa por aqui: ele sai no mesmo socket dos eventos, então já vem em ordem.
+   */
+  | { type: 'snapshot'; state: HelloState; during: readonly BridgeEvent[] }
   | { type: 'event'; event: BridgeEvent }
   | { type: 'focus'; sessionId: string }
   | { type: 'focusPane'; paneId?: string }
@@ -148,6 +156,7 @@ export function emptyUiState(): UiState {
     launcher: undefined,
     connected: false,
     instanceAclApplied: undefined,
+    version: undefined,
   };
 }
 
@@ -334,8 +343,28 @@ function reduceHello(state: UiState, hello: HelloState): UiState {
     // BR-07: vem do `hello`/`GET /api/state` a cada reconexao; o banner segue o
     // ESTADO, entao um core que voltou com a ACL aplicada apaga o aviso sozinho.
     instanceAclApplied: hello.instanceAclApplied,
+    version: hello.version,
     gitByWorkspace: hello.git ?? {},
   };
+}
+
+/**
+ * O snapshot do `GET /api/state` substitui as sessões (é a fonte da verdade),
+ * mas o core pode tê-lo montado ANTES de um evento que o WS já entregou: são
+ * dois sockets, e a resposta HTTP não tem ordem garantida contra o `/ws`. Foi
+ * o flake do cenário "fila" do e2e — o `GET` do `layout.changed` do split
+ * atendido 5 ms antes do `POST` do shell, a resposta aplicada depois do
+ * `session.created`, e o shell sumia da UI de vez (nada mais disparava outro
+ * `GET`). Reaplicar EM ORDEM os eventos de sessão do intervalo converge nos
+ * dois casos: o snapshot montado antes deles ganha o que faltava, e o montado
+ * depois recebe upserts/remoções idempotentes por id.
+ */
+export function replaysOverSnapshot(event: BridgeEvent): boolean {
+  return event.type.startsWith('session.');
+}
+
+function reduceSnapshot(state: UiState, hello: HelloState, during: readonly BridgeEvent[]): UiState {
+  return during.reduce(reduceEvent, reduceHello(state, hello));
 }
 
 function reduceEvent(state: UiState, event: BridgeEvent): UiState {
@@ -385,6 +414,13 @@ function reduceEvent(state: UiState, event: BridgeEvent): UiState {
       const existing = state.sessions[event.id];
       if (!existing) return state;
       const updated: Session = { ...existing, quota: event.quota };
+      return { ...state, sessions: { ...state.sessions, [event.id]: updated } };
+    }
+    case 'session.question': {
+      const existing = state.sessions[event.id];
+      if (!existing) return state;
+      const { question: _old, ...rest } = existing;
+      const updated: Session = event.question ? { ...rest, question: event.question } : rest;
       return { ...state, sessions: { ...state.sessions, [event.id]: updated } };
     }
     case 'session.exited': {
@@ -454,6 +490,8 @@ export function reduce(state: UiState, action: UiAction): UiState {
   switch (action.type) {
     case 'hello':
       return reduceHello(state, action.state);
+    case 'snapshot':
+      return reduceSnapshot(state, action.state, action.during);
     case 'event':
       return reduceEvent(state, action.event);
     case 'focus': {

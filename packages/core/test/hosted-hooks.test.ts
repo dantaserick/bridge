@@ -13,7 +13,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createCore } from '../src/core.js';
 import type { Core } from '../src/core.js';
 import { detailDone, detailThinking } from '../src/adapters/claude.js';
@@ -22,6 +22,13 @@ import type { BridgeEvent, LauncherStatus, Session } from '../src/model.js';
 import { tmpDir } from './tmp.js';
 
 const AUTH = { authorization: 'Bearer T' };
+
+// Os testes de `since` congelam só o `Date` (timers e I/O seguem reais) e
+// avançam o relógio na mão: separar dois timestamps com `setTimeout` real
+// dependia da granularidade do relógio do Windows (~15 ms).
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 interface Cenario {
   core: Core;
@@ -104,9 +111,10 @@ describe('hook numa sessão de shell — promoção a hospedeira', () => {
   it('o segundo hook não regrava o `since` nem repete o session.updated da promoção', async () => {
     const c = cenario();
     core = c.core;
+    vi.useFakeTimers({ toFake: ['Date'] });
     await hook(c.core, c.session.id, 'UserPromptSubmit', { session_id: 'conv_hosp_1' });
     const since = c.core.deps.sessions.get(c.session.id)?.hosted?.since;
-    await new Promise((r) => setTimeout(r, 5));
+    vi.advanceTimersByTime(1000);
     await hook(c.core, c.session.id, 'PreToolUse', { session_id: 'conv_hosp_1', tool_name: 'Read', tool_input: {} });
 
     const s = c.core.deps.sessions.get(c.session.id);
@@ -249,10 +257,11 @@ describe('SessionEnd numa hospedeira', () => {
   it('depois do fim, um hook novo hospeda de novo com um `since` novo', async () => {
     const c = cenario();
     core = c.core;
+    vi.useFakeTimers({ toFake: ['Date'] });
     await hook(c.core, c.session.id, 'UserPromptSubmit', { session_id: 'conv_hosp_1' });
     const primeiro = c.core.deps.sessions.get(c.session.id)?.hosted?.since ?? 0;
     await hook(c.core, c.session.id, 'SessionEnd', { session_id: 'conv_hosp_1', reason: 'exit' });
-    await new Promise((r) => setTimeout(r, 5));
+    vi.advanceTimersByTime(1000);
     await hook(c.core, c.session.id, 'UserPromptSubmit', { session_id: 'conv_hosp_2' });
 
     const s = c.core.deps.sessions.get(c.session.id);
@@ -556,5 +565,290 @@ describe('hostedAgents desligado e sessão de agente', () => {
     const res = await c.core.app.inject({ method: 'GET', url: '/api/launcher', headers: AUTH });
     const status = res.json() as LauncherStatus;
     expect(status.pending).toEqual([]);
+  });
+});
+
+/**
+ * Antigravity — o `agy` digitado num shell do Bridge lê o
+ * `hooks.json` GLOBAL e o shim pega o `BRIDGE_SESSION` do ambiente do shell: o
+ * primeiro hook (`PreInvocation`, o agy não manda `SessionStart`) é que promove.
+ * O formato do payload (`conversationId` camelCase) é que diz QUAL agente.
+ */
+describe('agy num shell — PreInvocation promove a hospedeira antigravity', () => {
+  let core: Core | undefined;
+
+  afterEach(async () => {
+    if (core) {
+      await core.stop();
+      core = undefined;
+    }
+  });
+
+  it('promove a antigravity, grava o conversationId e o transcriptPath', async () => {
+    const c = cenario();
+    core = c.core;
+    const transcriptPath = join(tmpDir('bridge-agy-brain-'), 'transcript.jsonl');
+    const artifactDirectoryPath = tmpDir('bridge-agy-art-');
+
+    const res = await hook(c.core, c.session.id, 'PreInvocation', {
+      conversationId: 'conv-agy-1',
+      transcriptPath,
+      artifactDirectoryPath,
+    });
+
+    expect(res.json()).toEqual({});
+    const s = c.core.deps.sessions.get(c.session.id);
+    expect(s?.hosted?.agent).toBe('antigravity');
+    expect(s?.agentSessionId).toBe('conv-agy-1');
+    expect(s?.transcriptPath).toBe(transcriptPath);
+    expect(s?.artifactDirectoryPath).toBe(artifactDirectoryPath);
+    expect(s?.state).toBe('running');
+    // O caminho chegou num `session.updated` (a UI e o roteiro enxergam a sessão nova).
+    expect(updates(c.events, c.session.id).some((u) => u.transcriptPath === transcriptPath)).toBe(true);
+  });
+
+  it('painel que era do Claude não troca de conversa por causa de um agy no shell', async () => {
+    const c = cenario();
+    core = c.core;
+    const pane = c.core.deps.db.panes.get(c.paneId)!;
+    c.core.deps.db.panes.update({ ...pane, lastAgent: 'claude', lastAgentSessionId: 'c1' });
+
+    await hook(c.core, c.session.id, 'PreInvocation', { conversationId: 'a1' });
+
+    // A sessão sabe da conversa dela; o painel continua lembrando a do Claude.
+    expect(c.core.deps.sessions.get(c.session.id)?.agentSessionId).toBe('a1');
+    expect(c.core.deps.db.panes.get(c.paneId)).toMatchObject({ lastAgent: 'claude', lastAgentSessionId: 'c1' });
+  });
+
+  it('painel sem agente nenhum aprende o hospedado junto com o id', async () => {
+    const c = cenario();
+    core = c.core;
+    await hook(c.core, c.session.id, 'PreInvocation', { conversationId: 'a1' });
+    expect(c.core.deps.db.panes.get(c.paneId)).toMatchObject({ lastAgent: 'antigravity', lastAgentSessionId: 'a1' });
+  });
+
+  it('painel que já era do antigravity grava o id novo', async () => {
+    const c = cenario();
+    core = c.core;
+    const pane = c.core.deps.db.panes.get(c.paneId)!;
+    c.core.deps.db.panes.update({ ...pane, lastAgent: 'antigravity', lastAgentSessionId: 'a0' });
+    await hook(c.core, c.session.id, 'PreInvocation', { conversationId: 'a1' });
+    expect(c.core.deps.db.panes.get(c.paneId)).toMatchObject({ lastAgent: 'antigravity', lastAgentSessionId: 'a1' });
+  });
+
+  it('transcriptPath relativo é ignorado (vira leitura de arquivo na recap)', async () => {
+    const c = cenario();
+    core = c.core;
+    await hook(c.core, c.session.id, 'PreInvocation', { conversationId: 'conv-agy-1', transcriptPath: 'rel/t.jsonl' });
+    expect(c.core.deps.sessions.get(c.session.id)?.transcriptPath).toBeUndefined();
+  });
+
+  it('com `sessions.hostedAgents` false responde {} e nada muda', async () => {
+    const c = cenario({ hostedAgents: false });
+    core = c.core;
+    const res = await hook(c.core, c.session.id, 'PreInvocation', {
+      conversationId: 'conv-agy-1',
+      transcriptPath: join(tmpDir('bridge-agy-brain-'), 'transcript.jsonl'),
+    });
+    expect(res.json()).toEqual({});
+    const s = c.core.deps.sessions.get(c.session.id);
+    expect(s?.hosted).toBeUndefined();
+    expect(s?.agentSessionId).toBeUndefined();
+    expect(s?.transcriptPath).toBeUndefined();
+    expect(updates(c.events, c.session.id)).toHaveLength(0);
+  });
+
+  it('um Stop depois NÃO encerra a hospedagem (o agy não manda fim detectável)', async () => {
+    const c = cenario();
+    core = c.core;
+    await hook(c.core, c.session.id, 'PreInvocation', { conversationId: 'conv-agy-1' });
+    await hook(c.core, c.session.id, 'Stop', { conversationId: 'conv-agy-1', terminationReason: 'COMPLETED', fullyIdle: true });
+    const s = c.core.deps.sessions.get(c.session.id);
+    expect(s?.hosted?.agent).toBe('antigravity');
+    expect(s?.state).toBe('done');
+  });
+});
+
+describe('sessão antigravity — o PreInvocation julga o resume', () => {
+  let core: Core | undefined;
+
+  afterEach(async () => {
+    if (core) {
+      await core.stop();
+      core = undefined;
+    }
+  });
+
+  function agySession(resumeRequested: string): { core: Core; id: string } {
+    const c = createCore({ profileDir: tmpDir('bridge-agy-resume-'), dbPath: ':memory:', port: 0, token: 'T' });
+    const cwd = tmpDir('bridge-agy-cwd-');
+    const { workspace, pane } = c.deps.layout.createWorkspace({ cwd });
+    const s = c.deps.sessions.create({
+      paneId: pane.id,
+      workspaceId: workspace.id,
+      kind: 'agent',
+      agent: 'antigravity',
+      cwd,
+      resumeRequested,
+    });
+    return { core: c, id: s.id };
+  }
+
+  it('conversationId igual ao pedido → ok', async () => {
+    const c = agySession('conv-x');
+    core = c.core;
+    await hook(c.core, c.id, 'PreInvocation', { conversationId: 'conv-x' });
+    expect(c.core.deps.sessions.get(c.id)?.resumeOutcome).toBe('ok');
+  });
+
+  it('outro conversationId → fresh, e o segundo PreInvocation não reabre o julgamento', async () => {
+    const c = agySession('conv-x');
+    core = c.core;
+    await hook(c.core, c.id, 'PreInvocation', { conversationId: 'conv-y' });
+    expect(c.core.deps.sessions.get(c.id)?.resumeOutcome).toBe('fresh');
+    await hook(c.core, c.id, 'PreInvocation', { conversationId: 'conv-x' });
+    expect(c.core.deps.sessions.get(c.id)?.resumeOutcome).toBe('fresh');
+  });
+
+  it('PreInvocation que chega com o veredito já dado não o reescreve (ok continua ok)', async () => {
+    const c = agySession('conv-x');
+    core = c.core;
+    await hook(c.core, c.id, 'PreInvocation', { conversationId: 'conv-x' });
+    await hook(c.core, c.id, 'PreInvocation', { conversationId: 'conv-z' });
+    expect(c.core.deps.sessions.get(c.id)?.resumeOutcome).toBe('ok');
+    // O id vigente segue o agente (é o que o próximo `--conversation` usa).
+    expect(c.core.deps.sessions.get(c.id)?.agentSessionId).toBe('conv-z');
+  });
+});
+
+/**
+ * Hook de OUTRO agente. O `hooks.json` do agy é global e todo PTY
+ * do Bridge carrega o `BRIDGE_SESSION`: um `agy -p` rodado pelo Bash do Claude
+ * bate na sessão do Claude. O formato do payload decide de quem é o hook.
+ */
+describe('formato do payload x agente da sessão', () => {
+  let core: Core | undefined;
+
+  afterEach(async () => {
+    if (core) {
+      await core.stop();
+      core = undefined;
+    }
+  });
+
+  it('sessão Claude de agente ignora PreInvocation/Stop do agy filho: {} e nada muda', async () => {
+    const c = createCore({ profileDir: tmpDir('bridge-r22-'), dbPath: ':memory:', port: 0, token: 'T' });
+    core = c;
+    const cwd = tmpDir('bridge-r22-cwd-');
+    const { workspace, pane } = c.deps.layout.createWorkspace({ cwd });
+    const s = c.deps.sessions.create({ paneId: pane.id, workspaceId: workspace.id, kind: 'agent', agent: 'claude', cwd });
+    await hook(c, s.id, 'UserPromptSubmit', { session_id: 'conv_claude_1' });
+    const antes = c.deps.sessions.get(s.id);
+    expect(antes?.state).toBe('running');
+
+    const transcriptPath = join(tmpDir('bridge-r22-brain-'), 'transcript.jsonl');
+    for (const event of ['PreInvocation', 'Stop']) {
+      const res = await hook(c, s.id, event, { conversationId: 'conv-agy-filho', transcriptPath, terminationReason: 'COMPLETED' });
+      expect(res.json()).toEqual({});
+    }
+    const depois = c.deps.sessions.get(s.id);
+    expect(depois?.agentSessionId).toBe('conv_claude_1');
+    expect(depois?.state).toBe('running');
+    expect(depois?.detail).toBe(antes?.detail);
+    expect(depois?.transcriptPath).toBeUndefined();
+  });
+
+  it('hospedeira antigravity em running ignora SessionStart do Claude: {} e continua antigravity', async () => {
+    const c = cenario();
+    core = c.core;
+    await hook(c.core, c.session.id, 'PreInvocation', { conversationId: 'conv-agy-1' });
+    expect(c.core.deps.sessions.get(c.session.id)?.state).toBe('running');
+
+    const res = await hook(c.core, c.session.id, 'SessionStart', { session_id: 'conv_claude_1', source: 'startup' });
+    expect(res.json()).toEqual({});
+    const s = c.core.deps.sessions.get(c.session.id);
+    expect(s?.hosted?.agent).toBe('antigravity');
+    expect(s?.agentSessionId).toBe('conv-agy-1');
+  });
+
+  it('hospedeira antigravity em done + SessionStart do Claude → vira claude, id novo, caminhos zerados', async () => {
+    const c = cenario();
+    core = c.core;
+    await hook(c.core, c.session.id, 'PreInvocation', {
+      conversationId: 'conv-agy-1',
+      transcriptPath: join(tmpDir('bridge-r22-brain-'), 'transcript.jsonl'),
+      artifactDirectoryPath: tmpDir('bridge-r22-art-'),
+    });
+    await hook(c.core, c.session.id, 'Stop', { conversationId: 'conv-agy-1', terminationReason: 'COMPLETED', fullyIdle: true });
+    expect(c.core.deps.sessions.get(c.session.id)?.state).toBe('done');
+
+    await hook(c.core, c.session.id, 'SessionStart', { session_id: 'conv_claude_1', source: 'startup' });
+    const s = c.core.deps.sessions.get(c.session.id);
+    expect(s?.hosted?.agent).toBe('claude');
+    expect(s?.agentSessionId).toBe('conv_claude_1');
+    expect(s?.transcriptPath).toBeUndefined();
+    expect(s?.artifactDirectoryPath).toBeUndefined();
+    expect(updates(c.events, c.session.id).at(-1)?.hosted?.agent).toBe('claude');
+  });
+
+  it('hospedeira claude em idle + PreInvocation do agy → vira antigravity', async () => {
+    const c = cenario();
+    core = c.core;
+    await hook(c.core, c.session.id, 'UserPromptSubmit', { session_id: 'conv_claude_1' });
+    c.core.deps.sessions.apply(c.session.id, { state: 'idle', detail: null, tool: null });
+
+    await hook(c.core, c.session.id, 'PreInvocation', { conversationId: 'conv-agy-1' });
+    const s = c.core.deps.sessions.get(c.session.id);
+    expect(s?.hosted?.agent).toBe('antigravity');
+    expect(s?.agentSessionId).toBe('conv-agy-1');
+    expect(s?.state).toBe('running');
+  });
+
+  it('hospedeira claude: PreInvocation em running, ou evento que não é de início, não troca', async () => {
+    const c = cenario();
+    core = c.core;
+    await hook(c.core, c.session.id, 'UserPromptSubmit', { session_id: 'conv_claude_1' });
+    expect((await hook(c.core, c.session.id, 'PreInvocation', { conversationId: 'conv-agy-1' })).json()).toEqual({});
+    c.core.deps.sessions.apply(c.session.id, { state: 'idle', detail: null, tool: null });
+    expect((await hook(c.core, c.session.id, 'Stop', { conversationId: 'conv-agy-1' })).json()).toEqual({});
+    const s = c.core.deps.sessions.get(c.session.id);
+    expect(s?.hosted?.agent).toBe('claude');
+    expect(s?.agentSessionId).toBe('conv_claude_1');
+    expect(s?.state).toBe('idle');
+  });
+
+  it('hook sem artifactDirectoryPath mantém a pasta anterior (e vice-versa)', async () => {
+    const c = cenario();
+    core = c.core;
+    const t1 = join(tmpDir('bridge-r22-brain-'), 'transcript.jsonl');
+    const art = tmpDir('bridge-r22-art-');
+    await hook(c.core, c.session.id, 'PreInvocation', { conversationId: 'conv-agy-1', transcriptPath: t1, artifactDirectoryPath: art });
+    const t2 = join(tmpDir('bridge-r22-brain-'), 'transcript.jsonl');
+    await hook(c.core, c.session.id, 'PostInvocation', { conversationId: 'conv-agy-1', transcriptPath: t2 });
+    expect(c.core.deps.sessions.get(c.session.id)?.artifactDirectoryPath).toBe(art);
+    expect(c.core.deps.sessions.get(c.session.id)?.transcriptPath).toBe(t2);
+    const art2 = tmpDir('bridge-r22-art-');
+    await hook(c.core, c.session.id, 'PostInvocation', { conversationId: 'conv-agy-1', artifactDirectoryPath: art2 });
+    expect(c.core.deps.sessions.get(c.session.id)?.transcriptPath).toBe(t2);
+    expect(c.core.deps.sessions.get(c.session.id)?.artifactDirectoryPath).toBe(art2);
+  });
+
+  it('PreInvocation SEM conversationId numa sessão antigravity com resume fecha a janela sem veredito', async () => {
+    const c = createCore({ profileDir: tmpDir('bridge-r22-'), dbPath: ':memory:', port: 0, token: 'T' });
+    core = c;
+    const cwd = tmpDir('bridge-r22-cwd-');
+    const { workspace, pane } = c.deps.layout.createWorkspace({ cwd });
+    const s = c.deps.sessions.create({
+      paneId: pane.id,
+      workspaceId: workspace.id,
+      kind: 'agent',
+      agent: 'antigravity',
+      cwd,
+      resumeRequested: 'conv-x',
+    });
+    await hook(c, s.id, 'PreInvocation', {});
+    expect(c.deps.sessions.get(s.id)?.resumeOutcome).toBeUndefined();
+    await hook(c, s.id, 'PreInvocation', { conversationId: 'conv-y' });
+    expect(c.deps.sessions.get(s.id)?.resumeOutcome).toBeUndefined();
   });
 });

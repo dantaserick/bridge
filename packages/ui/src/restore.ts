@@ -1,5 +1,5 @@
-import { DEFAULT_STORED_CONFIG } from '@bridge/shared';
-import type { AgentId, Language, LayoutSnapshot, Pane, Session } from '@bridge/shared';
+import { DEFAULT_KEYBINDINGS, DEFAULT_STORED_CONFIG } from '@bridge/shared';
+import type { AgentId, Keybindings, Language, LayoutSnapshot, Pane, Session } from '@bridge/shared';
 import { ApiError } from './api.js';
 import { tUi } from './i18n.js';
 
@@ -22,7 +22,30 @@ export interface RestoreEntry {
 }
 
 /**
- * O texto da faixa de um painel restaurado que era Claude Code.
+ * O nome de exibição do agente nas faixas de retomada
+ * e de resumo. Até aqui o texto dizia "Claude Code" fixo, e num painel do `agy`
+ * a faixa "retomando a sessão anterior do Claude Code · ee9df722" mostrava o
+ * id do Antigravity: o dono leu que o Bridge retomava o `agy` com id do Claude.
+ *
+ * Reusa as chaves do seletor da "Nova tarefa" (que já dizem "Claude Code" e
+ * "Antigravity") em vez de criar um terceiro par. `codex`/`gemini` não sobem
+ * pelo Bridge hoje; caem no Claude, como o `pane.lastAgent ?? 'claude'`.
+ */
+export function agentDisplayName(lang: Language, agent: AgentId): string {
+  return tUi(lang, agent === 'antigravity' ? 'dialog.task.agente.antigravity' : 'dialog.task.agente.claude');
+}
+
+/**
+ * O atalho que sobe este agente AGORA — o do `keybindings.json` do dono, não o
+ * padrão. Sem a tabela (ou sem a linha), o padrão de `@bridge/shared`.
+ */
+export function agentShortcut(agent: AgentId, keybindings?: Partial<Keybindings>): string {
+  const action = agent === 'antigravity' ? 'agent.antigravity' : 'agent.claude';
+  return keybindings?.[action] || DEFAULT_KEYBINDINGS[action];
+}
+
+/**
+ * O texto da faixa de um painel restaurado que era um agente.
  *
  * 13/09/2026 — a faixa saiu de DENTRO do xterm e virou uma linha do `Pane`,
  * acima do terminal, por isso o texto agora é puro (sem SGR 90 nem `\r\n`).
@@ -36,8 +59,11 @@ export interface RestoreEntry {
  * troca de idioma é ao vivo (a mesma razão que matou as `ENVIRONMENT_*` na
  * Task 1).
  */
-export function restoreHintBanner(lang: Language): string {
-  return tUi(lang, 'restore.faixa.dica');
+export function restoreHintBanner(lang: Language, agent: AgentId, shortcut?: string): string {
+  return tUi(lang, 'restore.faixa.dica', {
+    agente: agentDisplayName(lang, agent),
+    atalho: shortcut || agentShortcut(agent),
+  });
 }
 
 /**
@@ -48,8 +74,11 @@ export function restoreHintBanner(lang: Language): string {
  * do primeiro desenho do agente. Sem id (Claude que morreu antes do primeiro
  * hook), a frase vai sozinha: o painel volta como Claude limpo.
  */
-export function restoreResumeBanner(lang: Language, id?: string): string {
-  return id ? tUi(lang, 'restore.faixa.retomandoId', { id: id.slice(0, 8) }) : tUi(lang, 'restore.faixa.retomando');
+export function restoreResumeBanner(lang: Language, agent: AgentId, id?: string): string {
+  const agente = agentDisplayName(lang, agent);
+  return id
+    ? tUi(lang, 'restore.faixa.retomandoId', { agente, id: id.slice(0, 8) })
+    : tUi(lang, 'restore.faixa.retomando', { agente });
 }
 
 /**
@@ -201,9 +230,9 @@ export function restoreFailureMessage(errors: readonly unknown[], lang: Language
  * frase é só pra o dono saber POR QUE o Claude não voltou (binário sumiu do
  * PATH, 422 `agent-unavailable`, cwd que não existe mais).
  */
-export function resumeFailureMessage(err: unknown, lang: Language): string {
+export function resumeFailureMessage(err: unknown, lang: Language, agent: AgentId): string {
   const detail = err instanceof Error ? err.message : String(err);
-  return tUi(lang, 'restore.erro.resume', { detalhe: detail });
+  return tUi(lang, 'restore.erro.resume', { agente: agentDisplayName(lang, agent), detalhe: detail });
 }
 
 /**
@@ -228,6 +257,14 @@ export function resumeFailureMessage(err: unknown, lang: Language): string {
  * ia nascer. Com o core reservando o painel (0.6.0) isso vira um 409 silencioso
  * em vez de duas sessões vivas — mas continua sendo um pedido inútil, e um
  * `pwsh` no painel se o Claude demorar mais que o shell.
+ *
+ * Criação por FORA desta UI (CLI, script, outra janela) não passa por aqui. O
+ * que a cobre é o core: `POST /api/tasks` e `POST /api/workspaces` com
+ * `agent` reservam o primeiro painel no mesmo tique em que o workspace nasce
+ * (achado do cenário 9 do e2e), e o shell que a restauração pedir ali volta
+ * 409 — que o `isPaneAlreadyBusy` já engole. Criação em DUAS chamadas
+ * (workspace, depois sessão) por fora continua sem reserva: o core não tem
+ * como saber que um agente vem depois.
  */
 export function shouldSkipRestore(state: { creating: boolean; restored: boolean }): boolean {
   return restoreDecision(state) !== 'restore';

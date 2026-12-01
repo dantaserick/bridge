@@ -44,6 +44,23 @@ describe('catálogo', () => {
     }
   });
 
+  /** Chaves de UI do Antigravity e do `bridge ask`. */
+  it('as chaves do Antigravity existem nos dois idiomas', () => {
+    const chaves = [
+      'pane.vazio.antigravity', 'pane.vazio.antigravity.titulo',
+      'dialog.task.agente', 'dialog.task.agente.claude', 'dialog.task.agente.antigravity',
+      'dialog.task.aviso.antigravityNaoSubiu', 'cli.uso.ask', 'cli.ask.semPrompt',
+      'cli.ask.agenteInvalido', 'cli.ask.semResposta', 'cli.ask.cabecalho',
+    ] as MessageKey[];
+    for (const key of chaves) {
+      expect(ptBR[key], `pt-BR ${key}`).toBeTruthy();
+      expect(en[key], `en ${key}`).toBeTruthy();
+    }
+    expect(t('pt-BR', 'cli.ask.cabecalho', { sessionId: 's1', agent: 'antigravity', texto: 'oi' })).toContain('s1');
+    expect(t('pt-BR', 'cli.ajuda', { versao: '0' })).toContain('bridge ask');
+    expect(t('en', 'cli.ajuda', { versao: '0' })).toContain('bridge ask');
+  });
+
   it('LANGUAGES lista os dois idiomas', () => {
     expect(LANGUAGES).toEqual(['pt-BR', 'en']);
   });

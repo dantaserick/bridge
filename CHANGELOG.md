@@ -2,11 +2,162 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Single version at the root (`package.json`), mirrored across the packages. Entries from 0.1.0 to 0.9.0 **predate the first public commit** (see ADR-003): the dates are of verified delivery, not of a tag. From 0.9.0 onward, each version is a tag and a release.
 
+## [0.22.2] — 2026-11-30 — Antigravity next to Claude Code
+
+The big change since 0.18.2: Bridge now runs **two agents side by side**.
+Antigravity's command-line agent (`agy`) sits next to Claude Code — same
+sidebar, same states, same notifications, same scope guard — and each of the
+two can ask the other for a second opinion from inside its own session. This
+entry covers everything since 0.18.2 (0.18.3 through 0.22.2).
+
+Nothing new is required to keep using Claude Code: with no `agy` installed,
+the Antigravity entry points report that it is missing and everything else
+behaves as before.
+
+### Added
+
+- **Antigravity as a second agent.** `agy` is found with `where.exe agy`, then
+  `%LOCALAPPDATA%\agy\bin\agy.exe`; `BRIDGE_ANTIGRAVITY_BIN` pins a specific
+  binary. Open it with **`Ctrl+Shift+A`** (configurable in Settings →
+  Shortcuts, "Antigravity in the pane"), the **"Open Antigravity"** button on
+  an empty pane, **"New Antigravity"** in a workspace's "⋯" menu, the "Agent"
+  selector (Claude Code / Antigravity) in the New task dialog, or `--agent
+  antigravity` (alias `agy`) on `bridge new` and `bridge task new`. Resuming a
+  pane runs `agy --conversation <id>`, the same path the restoration uses for
+  Claude Code (`agy` has no `--model` flag, so Bridge passes none), and the
+  "resuming the previous … session" text names the pane's agent.
+  Antigravity in a WSL workspace is not supported yet.
+- **State in the sidebar, from `agy`'s own hooks.** The five Antigravity hooks
+  (`PreInvocation`, `PostInvocation`, `PreToolUse`, `PostToolUse`, `Stop`)
+  become the same rings Claude Code has: running (with the tool and its
+  argument), **"waiting for you"** when the agent asks a question
+  (`ask_question`), done with a notification, stuck when it stops on an error
+  or a budget ceiling, idle when you cancel. `agy`'s "Run this command?" dialog
+  fires no hook, so Bridge recognizes it from the terminal screen: the session
+  shows **"waiting for permission"** and the "Waiting for you" notification
+  fires, as it does for Claude Code. Bridge never answers the dialog for you.
+- **Hooks without touching your repository.** Antigravity reads one global
+  `hooks.json`, with no per-session settings. Bridge writes
+  `~/.gemini/config/hooks.json` non-destructively — only the `bridge` key,
+  everything else in the file is preserved, the write is atomic, an
+  unparsable file is copied to `hooks.json.bridge-bak` first, and a file that
+  exists but can't be read (locked, no permission) is left untouched — plus a
+  small `bridge-hook.cmd` beside it that calls the same shim Claude Code uses.
+  The shim reads `BRIDGE_SESSION` from the environment `agy` inherits, so an
+  `agy` started outside Bridge is ignored (the shim answers at once, with no
+  network — and, on `PreToolUse`, with `{"decision":"ask"}`, because `agy`
+  reads a bare `{}` there as "denied"; the decision goes back to `agy`'s own
+  policy, and the shim never answers `allow`), and a hook whose format does not
+  match the session's agent is ignored too. The files are written when an
+  Antigravity session launches and, if `agy` is installed, once at startup.
+- **Scope guard for Antigravity.** `write_to_file`, `replace_file_content` and
+  `multi_replace_file_content` go through the same fence between worktrees as
+  Claude Code's tools; a write outside the workspace is refused with the same
+  reason text.
+- **A shell that runs `agy`.** Typing `agy` in a Bridge shell promotes the
+  session to host on the first hook, like `claude` does since 0.12.0: the row
+  shows `antigravity`, with state and notifications.
+- **`bridge ask` — a second opinion from the other agent.**
+  `bridge ask --agent antigravity|claude|agy "request"` reuses the "reviewer
+  pane" an earlier `ask` opened in the same workspace — or splits the pane and
+  starts one (`--new` forces it) — sends the request as a one-step script,
+  waits for the turn to end and prints the agent's final answer with its shape
+  preserved (`--json` for the raw reply). With `--agent` alone it only types
+  into a session it opened itself, never into one of yours; `--session <id>`
+  (or a leading session id) aims it at a specific session, used as given. On
+  a freshly opened pane it waits for the screen to settle (1.5 s of quiet,
+  30 s ceiling) before typing, because `agy` takes seconds to start. `Ctrl+C`
+  cancels the script.
+- **The `bridge-peer-review` skill.** Each time an agent starts, Bridge writes
+  the same skill to `~/.claude/skills/bridge-peer-review/` and
+  `~/.gemini/config/skills/bridge-peer-review/` (only when its content
+  changed), so "ask Antigravity to review this" and "ask Claude to review
+  this" work in plain language. The default is a hidden one-turn run (`agy -p`
+  / `claude -p`, read-only); `bridge ask` is the side-pane variant, for when
+  you want to watch.
+- **Antigravity limits and usage.** The core reads `agy -p "/usage"
+  --output-format json` (no model turn, no tokens) at startup, when an `agy`
+  session's `Stop` arrives (at most once a minute), every 5 minutes while an
+  `agy` session is alive, and when the usage panel asks
+  (`POST /api/usage/limits/refresh`). The windows (5 h and weekly, per quota
+  group such as "Gemini Models" or "Claude and GPT models") show next to
+  Claude's without either overwriting the other. Tokens come from `agy`'s
+  `transcript_full.jsonl`, by day × model × project, and the Usage panel gets
+  an **Agent** selector (**Claude | Antigravity**) and, for Antigravity, a
+  **Quota** column naming each model's group; the cost columns show "—"
+  because Antigravity has no price table here. A strip under the sidebar's
+  limits shows the quota group of the model in use. `GET /api/usage` takes
+  `agent=` (default `claude`). The probe inherits the core's hidden console
+  instead of using `windowsHide` (which allocates a new console per call, and
+  Windows 11 hands it to Windows Terminal, flashing a window) and runs with
+  `AGY_CLI_DISABLE_AUTO_UPDATE=true` (only the literal `true` counts), so
+  `agy`'s own 15-minute background updater doesn't flash one either.
+- **Title and context line for `agy` sessions.** `agy` writes no title to the
+  terminal, so the sidebar reads the conversation's subject from its
+  `conversation_summaries.db`; the quota line shows the context and the model
+  of the last answer, taken from the transcript.
+- **The agent's mark** (Claude Code's spark, Antigravity's arch) before the
+  state ring in the sidebar and in notifications.
+- **The conversation's subject in the sidebar.** For Claude Code too: the row
+  shows the title Claude Code sets on the terminal (`✳ <subject>`) instead of
+  plain `claude`, with the full text in the tooltip; a shell keeps saying
+  `shell`.
+- **Bridge's version in Settings**, in the System section ("Bridge 0.22.2").
+- `BRIDGE_ANTIGRAVITY_HOME` (where the core reads `agy`'s data, default
+  `~/.gemini/antigravity-cli`), `BRIDGE_GEMINI_CONFIG_DIR` and
+  `BRIDGE_CLAUDE_CONFIG_DIR` (where the hooks and the skill are written). They
+  exist so the test suites never touch your real `~/.claude` or `~/.gemini`.
+- `packages/shell/scripts/verify-installer.mjs`, which checks the NSIS
+  installer's CRC after `npm run dist`.
+
+### Changed
+
+- **`/api` and `/ws` accept only the UI's exact origin** (`http://127.0.0.1:<core
+  port>` or `localhost`; the Vite dev port only in dev mode). Before, any
+  loopback port passed, so a local service could open the `/ws` from a page.
+  A request with no `Origin` (the CLI, the hooks, the Electron main process)
+  is still authenticated by the token alone.
+- **The installer is DPI-aware** (`ManifestDPIAware true`).
+- **A pane waiting in the launch queue says so**: "in the scheduler queue
+  (position N)", with a tooltip explaining that it starts on its own when its
+  turn comes.
+
+### Fixed
+
+- **Claude Code from the native installer opens again.** `where.exe claude`
+  finds `~/.local/bin/claude.exe` and no `.cmd`; the resolver only accepted
+  `.cmd`, fell back to the literal `claude.cmd` and the pane opened with
+  "'claude.cmd' is not recognized". It now takes `.cmd` or `.exe` in `PATH`
+  order and runs the `.exe` directly, including as the target of a shell's
+  `claude` wrapper (without that, a `claude` typed in a shell ran bare — no
+  status line, no limit bars).
+- **A task created from outside the UI no longer loses its pane to the
+  restoration.** `bridge new` and `POST /api/tasks` with an agent announced the
+  workspace seconds before the agent started, and the restoration opened a
+  shell in that pane. The core now reserves the pane in the same tick the
+  workspace is born.
+- **`bridge task new --no-agent <repo>` swallowed the `<repo>`** as the value
+  of the flag. The parser now knows which flags never take a value
+  (`--no-agent`, `--no-ff`, `--rescan`, `--new`).
+- **Test suites read the real `~/.claude`.** They are isolated now, and none
+  of them runs the real `agy`.
+
+### Verification
+
+- `npm run typecheck` clean in the five packages.
+- Unit suites on this version: shared 139 · core 1409 (+ 3 skipped) · cli 122
+  · ui 866 · shell 123.
+- `npm run e2e` (Playwright + real Electron, a real core and a real PTY):
+  **16/16**, including the two Antigravity scenarios with a fake `agy`.
+- The suites never run the real `agy`: `BRIDGE_ANTIGRAVITY_BIN` points at a
+  fake or at nothing, and the screen-recognition fixtures are captures of its
+  real dialogs.
+
 ## [0.18.2] — 2026-09-23 — build fixes
 
 ### Fixed
 
-- Internal changes, no effect on the public edition.
+- Internal build changes.
 - SHA-256 of `Bridge Setup 0.18.2.exe` (122,332,789 bytes):
   `1c2ac8bbedea8a2f272c947fac841209dc2235e498631b4dd279a53b55704f5b`.
 

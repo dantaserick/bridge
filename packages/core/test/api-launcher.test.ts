@@ -206,6 +206,92 @@ describe('API do escalonador de lançamentos', () => {
     expect((await launcherStatus(c)).pending).toHaveLength(0);
   }, 30000);
 
+  /**
+   * O painel de um agente
+   * ENFILEIRADO (202) é do pendente. Antes, o `core.createSession` de shell não
+   * consultava o escalonador: a restauração da UI (ou um Enter no painel
+   * vazio) punha um shell ali, e o agente, quando chegava a vez, morria de
+   * `pane-busy` dentro do `lastError`. Agora quem chega depois leva o 409 que a
+   * restauração já engole (`isPaneAlreadyBusy`).
+   */
+  it('painel ENFILEIRADO recusa shell (e qualquer createSession) com 409 pane-busy', async () => {
+    core = makeCore();
+    const c = core;
+    fakeClaude(c);
+    c.updateConfig({ sessions: { maxConcurrentAgents: 1 } });
+    const first = await newPane(c);
+    const second = await splitPane(c, first);
+    await postAgent(c, first);
+    expect((await postAgent(c, second)).status).toBe(202);
+
+    const shell = await c.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: AUTH,
+      payload: { paneId: second, kind: 'shell' },
+    });
+    expect(shell.statusCode).toBe(409);
+    expect(shell.json()).toMatchObject({ code: 'pane-busy' });
+    // Pela função do core também (é ela que o `bridge resume` chama).
+    await expect(c.createSession({ paneId: second, kind: 'agent', agent: 'claude' })).rejects.toMatchObject({
+      name: 'PaneBusyError',
+    });
+    // O pendente segue intacto na fila, e nenhuma sessão nasceu no painel.
+    expect((await launcherStatus(c)).pending.map((p) => p.paneId)).toEqual([second]);
+    expect(c.deps.sessions.list().filter((s) => s.paneId === second)).toHaveLength(0);
+  }, 30000);
+
+  it('o próprio lançamento da fila NÃO esbarra na reserva do painel (a fila anda)', async () => {
+    core = makeCore();
+    const c = core;
+    fakeClaude(c);
+    c.updateConfig({ sessions: { maxConcurrentAgents: 1 } });
+    const first = await newPane(c);
+    const second = await splitPane(c, first);
+    await postAgent(c, first);
+    await postAgent(c, second);
+    await c.app.inject({ method: 'POST', url: '/api/launcher/launch-now', headers: AUTH, payload: {} });
+    await waitFor(() => c.deps.sessions.list().some((s) => s.paneId === second && s.kind === 'agent'));
+    expect((await launcherStatus(c)).lastError).toBeUndefined();
+  }, 30000);
+
+  it('cancelar o pendente devolve o painel: o shell sobe', async () => {
+    core = makeCore();
+    const c = core;
+    fakeClaude(c);
+    c.updateConfig({ sessions: { maxConcurrentAgents: 1 } });
+    const first = await newPane(c);
+    const second = await splitPane(c, first);
+    await postAgent(c, first);
+    const queued = (await postAgent(c, second)).body as QueuedLaunch;
+    await c.app.inject({ method: 'DELETE', url: `/api/launcher/pending/${queued.id}`, headers: AUTH });
+
+    const shell = await c.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: AUTH,
+      payload: { paneId: second, kind: 'shell' },
+    });
+    expect(shell.statusCode).toBe(201);
+  }, 30000);
+
+  it('fechar o painel ENFILEIRADO cancela o pendente (não vira `lastError` depois)', async () => {
+    core = makeCore();
+    const c = core;
+    fakeClaude(c);
+    c.updateConfig({ sessions: { maxConcurrentAgents: 1 } });
+    const first = await newPane(c);
+    const second = await splitPane(c, first);
+    await postAgent(c, first);
+    await postAgent(c, second);
+
+    const del = await c.app.inject({ method: 'DELETE', url: `/api/panes/${second}`, headers: AUTH });
+    expect(del.statusCode).toBe(200);
+    const status = await launcherStatus(c);
+    expect(status.pending).toHaveLength(0);
+    expect(status.lastError).toBeUndefined();
+  }, 30000);
+
   it('painel inexistente é 404 na hora, não uma promessa na fila', async () => {
     core = makeCore();
     const c = core;
@@ -395,4 +481,79 @@ describe('limite do servidor detectado na saída do PTY', () => {
     await waitFor(() => c.deps.sessions.get(outroId)?.state === 'server-limited');
     expect((await launcherStatus(c)).spacingMs).toBe(5000);
   }, 60000);
+});
+
+/**
+ * A marca `tag` de quem abriu a sessão. Hoje só o `bridge ask`
+ * manda (`'bridge-ask'`), e é por ela que o `ask` seguinte acha o painel do
+ * revisor. Vale no 201 e no lançamento que a fila solta depois.
+ */
+describe('POST /api/sessions { tag }', () => {
+  let core: Core | undefined;
+
+  afterEach(async () => {
+    if (core) {
+      await core.stop();
+      core = undefined;
+    }
+  });
+
+  async function stateSession(c: Core, paneId: string): Promise<Session | undefined> {
+    const res = await c.app.inject({ method: 'GET', url: '/api/state', headers: AUTH });
+    return (res.json() as { sessions: Session[] }).sessions.find((s) => s.paneId === paneId);
+  }
+
+  it('201: a marca fica na sessão e aparece no GET /api/state', async () => {
+    core = makeCore();
+    const c = core;
+    fakeClaude(c);
+    const paneId = await newPane(c);
+    const res = await c.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: AUTH,
+      payload: { paneId, kind: 'agent', agent: 'claude', tag: 'bridge-ask' },
+    });
+    expect(res.statusCode).toBe(201);
+    expect(res.json()).toMatchObject({ tag: 'bridge-ask' });
+    expect((await stateSession(c, paneId))?.tag).toBe('bridge-ask');
+  }, 30000);
+
+  it('202 + launch-now: a sessão que a fila solta também leva a marca', async () => {
+    core = makeCore();
+    const c = core;
+    fakeClaude(c);
+    c.updateConfig({ sessions: { maxConcurrentAgents: 1 } });
+    const first = await newPane(c);
+    const second = await splitPane(c, first);
+    await postAgent(c, first);
+    const res = await c.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: AUTH,
+      payload: { paneId: second, kind: 'agent', agent: 'claude', tag: 'bridge-ask' },
+    });
+    expect(res.statusCode).toBe(202);
+    await c.app.inject({ method: 'POST', url: '/api/launcher/launch-now', headers: AUTH, payload: {} });
+    await waitFor(() => c.deps.sessions.list().some((s) => s.paneId === second));
+    expect((await stateSession(c, second))?.tag).toBe('bridge-ask');
+    // Sem `tag` no pedido, sem marca.
+    expect((await stateSession(c, first))?.tag).toBeUndefined();
+  }, 30000);
+
+  it('tag fora da forma → 400', async () => {
+    core = makeCore();
+    const c = core;
+    fakeClaude(c);
+    const paneId = await newPane(c);
+    for (const tag of ['Bridge-Ask', '-x', '', 'a'.repeat(33), 'com espaço']) {
+      const res = await c.app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers: AUTH,
+        payload: { paneId, kind: 'agent', agent: 'claude', tag },
+      });
+      expect(res.statusCode, tag).toBe(400);
+    }
+  }, 30000);
 });

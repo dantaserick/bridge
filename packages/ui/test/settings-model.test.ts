@@ -327,6 +327,11 @@ describe('tabela de atalhos', () => {
     expect(rows.find((r) => r.action === 'settings.open')?.chord).toBe('Ctrl+,');
   });
 
+  it('o atalho do Antigravity tem rótulo nos dois idiomas', () => {
+    expect(keyActionLabel('agent.antigravity', PT)).toBe('Antigravity no painel');
+    expect(keyActionLabel('agent.antigravity', 'en')).toBe('Antigravity in the pane');
+  });
+
   /** Ação nova no shared sem rótulo aqui sairia com `undefined` na tabela. */
   it('toda ação tem rótulo próprio, e nenhuma repete o de outra', () => {
     const rotulos = KEY_ACTIONS.map((action) => keyActionLabel(action, PT));

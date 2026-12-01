@@ -16,7 +16,7 @@ import type { Language, LanguageSetting } from './i18n/index.js';
  * andar; virar `stuck` culparia o agente por uma coisa que é do outro lado.
  */
 export type SessionState = 'idle' | 'running' | 'needs-input' | 'done' | 'stuck' | 'exited' | 'server-limited';
-export type AgentId = 'claude' | 'codex' | 'gemini';
+export type AgentId = 'claude' | 'antigravity' | 'codex' | 'gemini';
 export type NotificationKind = 'needs-input' | 'done' | 'stuck' | 'custom';
 
 export interface Repo {
@@ -237,12 +237,45 @@ export interface HostedAgent {
   since: number;
 }
 
+/** Limites da pergunta que o agente faz (cortados no core, com `sanitizeDisplay`). */
+export const QUESTION_MAX_ITEMS = 4;
+export const QUESTION_MAX_OPTIONS = 8;
+export const QUESTION_TEXT_MAX = 200;
+export const QUESTION_LABEL_MAX = 80;
+export const QUESTION_DESC_MAX = 160;
+
+export interface PendingQuestionOption {
+  label: string;
+  description?: string;
+}
+
+export interface PendingQuestionItem {
+  text: string;
+  header?: string;
+  multi: boolean;
+  options: PendingQuestionOption[];
+}
+
+/**
+ * Pergunta aberta de um agente, mostrada como estado da sessão. `kind`:
+ * `choice` (AskUserQuestion) ou `permission` (aprovar/negar a ferramenta).
+ */
+export interface PendingQuestion {
+  id: string;
+  agent: AgentId;
+  kind: 'choice' | 'permission';
+  items: PendingQuestionItem[];
+  at: number;
+}
+
 export interface Session {
   id: string;
   paneId: string;
   workspaceId: string;
   kind: 'shell' | 'agent';
   agent?: AgentId;
+  /** Pergunta aberta do agente; some quando é respondida (`session.question` com `null`). */
+  question?: PendingQuestion;
   /**
    * Presente enquanto esta sessão de SHELL hospeda um agente (ver
    * `HostedAgent`). `kind` NÃO muda junto: a sessão nasceu shell, é shell na
@@ -251,6 +284,14 @@ export interface Session {
    * dentro. Nunca aparece em sessão de agente.
    */
   hosted?: HostedAgent;
+  /**
+   * Marca de QUEM abriu a sessão, dada no `POST /api/sessions`.
+   * Fica em memória e no snapshot (`GET /api/state`/`hello`), nunca no banco:
+   * é fato sobre este processo. Hoje só existe `'bridge-ask'` — o painel do
+   * revisor que um `bridge ask` abriu, e o único que o `ask` seguinte
+   * reaproveita (nunca a conversa de trabalho do dono, nem uma hospedeira).
+   */
+  tag?: string;
   /**
    * Subagentes VIVOS desta sessão (12/09/2026), contados pelos hooks
    * `SubagentStart`/`SubagentStop`. Só memória: é fato sobre o processo. É o
@@ -287,7 +328,19 @@ export interface Session {
    * a sessão existe pro Bridge mas ainda não tem id do lado do agente.
    */
   agentSessionId?: string;
+  /**
+   * Caminhos que TODO hook do Antigravity traz (transcript.jsonl e a pasta de
+   * artefatos da conversa). Ficam só em memória: a rota de hooks grava, o resumo e o `/reply` leem.
+   */
+  transcriptPath?: string;
+  artifactDirectoryPath?: string;
   state: SessionState;
+  /**
+   * O assunto da conversa, do título que o agente põe no terminal (OSC 0/2).
+   * Só em sessão de agente ou hospedeira; a sidebar o mostra no lugar do nome
+   * do agente. Ver `SessionManager.noteTitle`.
+   */
+  title?: string;
   detail?: string;
   tool?: string;
   /**
@@ -425,6 +478,12 @@ export interface LauncherStatus {
   spacingMs: number;
   /** Quando o próximo da fila sai, quando dá pra prever (epoch ms). */
   nextAt?: number;
+  /**
+   * A fila, na ordem. Cada entrada leva o `paneId` e a `position` — é por
+   * eles que o PAINEL acha o pendente dele e diz "na fila do escalonador
+   * (posição N)" (`paneQueuePosition` da UI). Só ids e números: o pedido cru
+   * (`cwd`, `initialCommand`, `resume`) fica no core, no `LaunchTicket`.
+   */
   pending: PendingLaunch[];
   /**
    * O último lançamento da FILA que falhou. Um pedido enfileirado já respondeu
@@ -577,6 +636,21 @@ export interface UsageLimitWindow {
   resetsAt?: number;
   /** Quando o Bridge viu esta janela pela última vez (epoch ms). */
   seenAt: number;
+  /** De qual agente é a janela. Ausente = `claude` (snapshots antigos do banco). */
+  agent?: UsageAgent;
+  /** Grupo de modelos da janela do Antigravity (nome sanitizado). */
+  group?: string;
+}
+
+/** Os agentes cujo consumo o painel de uso separa. */
+export type UsageAgent = 'claude' | 'antigravity';
+
+/** Prefixo da chave `window` das janelas do Antigravity (`agy:<grupo>:<janela>`). */
+export const AGY_WINDOW_PREFIX = 'agy:';
+
+/** Dono da janela, pelo prefixo da chave: é o que vale quando `agent` não veio. */
+export function limitAgent(w: UsageLimitWindow): UsageAgent {
+  return w.window.startsWith(AGY_WINDOW_PREFIX) ? 'antigravity' : 'claude';
 }
 
 /**
@@ -766,6 +840,10 @@ export interface UsageReport {
    * dizer de QUANDO é a estimativa.
    */
   pricingAsOf: string;
+  /** Qual agente este relatório descreve. */
+  agent: UsageAgent;
+  /** Pasta de onde o agente é lido (`claudeHome` repetido pro Claude; o estado vazio mostra). */
+  agentHome: string;
   /** Pasta de onde os transcripts são lidos — é o que o estado vazio mostra. */
   claudeHome: string;
   /** Transcripts já varridos (linha do estado vazio: "0 arquivo em …"). */

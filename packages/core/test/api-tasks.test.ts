@@ -4,9 +4,18 @@ import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { createCore } from '../src/core.js';
 import type { Core } from '../src/core.js';
+import * as gitModule from '../src/git.js';
+
+// `detectRepo` vira espião que delega pro real: a suíte inteira continua com o
+// git de verdade, e o teste de contagem lê quantas vezes o
+// `createTask` detectou. Namespace ESM não aceita `vi.spyOn`, daí o `vi.mock`.
+vi.mock('../src/git.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../src/git.js')>();
+  return { ...real, detectRepo: vi.fn(real.detectRepo) };
+});
 
 /**
  * Fase 3 pela API: repo detectado no workspace, tarefa (worktree) criada pela
@@ -293,6 +302,41 @@ describe('POST /api/tasks (worktree por tarefa)', () => {
     const res = await createTask(core, { repoId, name: 'tarefa-dev', base: 'dev' });
     expect(res.statusCode).toBe(201);
     expect(res.body.workspace.worktree?.base).toBe('dev');
+  }, 40_000);
+
+  /**
+   * O `resolveRepo` já detectou o repo; sem `base`, o
+   * `createTask` detectava DE NOVO a mesma pasta só pra ler o branch. Sobram
+   * duas: a da resolução e a do `openWorkspace` no worktree novo (essa olha
+   * outra pasta e é ela que grava o caminho canônico do worktree).
+   */
+  it('sem base, detecta o repo uma vez só antes do worktree (repoPath e repoId)', async () => {
+    core = newCore();
+    const repo = makeRepo();
+    const detect = vi.mocked(gitModule.detectRepo);
+
+    detect.mockClear();
+    const porPath = await createTask(core, { repoPath: repo, name: 'conta-path' });
+    expect(porPath.statusCode).toBe(201);
+    expect(porPath.body.workspace.worktree?.base).toBe('main');
+    expect(detect).toHaveBeenCalledTimes(2);
+
+    detect.mockClear();
+    const porId = await createTask(core, { repoId: porPath.body.workspace.repoId, name: 'conta-id' });
+    expect(porId.statusCode).toBe(201);
+    expect(porId.body.workspace.worktree?.base).toBe('main');
+    expect(detect).toHaveBeenCalledTimes(2);
+  }, 40_000);
+
+  it('repoPath apontando pra um worktree: o base continua sendo o branch do PRINCIPAL', async () => {
+    core = newCore();
+    const repo = makeRepo();
+    const primeira = await createTask(core, { repoPath: repo, name: 'origem' });
+    expect(primeira.statusCode).toBe(201);
+
+    const res = await createTask(core, { repoPath: join(repo, '.worktrees', 'origem'), name: 'derivada' });
+    expect(res.statusCode).toBe(201);
+    expect(res.body.workspace.worktree?.base).toBe('main');
   }, 40_000);
 
   it('nome duplicado → 409 { code: "exists" }', async () => {
@@ -948,5 +992,142 @@ describe('R1/R7/R3 pela API: recusas de merge, repo sem commit e "Definir base�
     expect(merge.statusCode).toBe(200);
     // Mesclou o branch de AGORA: o arquivo dele esta no base.
     expect(existsSync(join(repo, 'novo.txt'))).toBe(true);
+  }, 60_000);
+});
+
+/**
+ * Achado do fechamento da 0.11.0 (cenário 9 do e2e) — criação por FORA da UI.
+ *
+ * A UI protege a própria criação com o registro de "criação em voo" do
+ * `restore.ts`, mas um `POST /api/tasks { agent }` vindo da CLI ou de um
+ * script não passa por ele: o `layout.changed` da criação chega na UI, a
+ * restauração enxerga um painel SEM sessão e abre um shell nele — e o agente
+ * da tarefa morria de `pane-busy`, com `201` sem `session`.
+ *
+ * O cliente abaixo faz exatamente o que a restauração faz: a cada
+ * `layout.changed`, lê o estado pela API e pede um shell em todo painel de
+ * terminal sem sessão. Ele reage num MICROTASK — mais cedo do que qualquer
+ * cliente real (WS + HTTP são macrotasks) —, então a reserva do painel tem que
+ * existir no mesmo tique síncrono em que o workspace nasce.
+ */
+describe('criação com agente por fora da UI reserva o painel antes do layout.changed', () => {
+  let core: Core | undefined;
+  let off: (() => void) | undefined;
+
+  afterEach(async () => {
+    off?.();
+    off = undefined;
+    if (core) {
+      await core.stop();
+      core = undefined;
+    }
+  });
+
+  function fakeClaude(c: Core): void {
+    c.deps.adapters.claude = {
+      id: 'claude',
+      label: 'Claude falso',
+      // Lento de propósito: é a janela do `claude --version` real, onde a
+      // restauração entrava.
+      available: () => new Promise((resolve) => setTimeout(() => resolve({ ok: true }), 200)),
+      launch: () => ({
+        bin: process.execPath,
+        args: [join(__dirname, 'fake-agent.cjs')],
+        env: { ...process.env } as Record<string, string>,
+        files: [],
+      }),
+      onHook: () => ({}),
+    };
+  }
+
+  /** O que a restauração da UI faz, como cliente da API. Devolve os status dos shells pedidos. */
+  function restoreLikeClient(c: Core): Array<Promise<number>> {
+    const asked = new Set<string>();
+    const results: Array<Promise<number>> = [];
+    off = c.deps.bus.on((event) => {
+      if (event.type !== 'layout.changed') return;
+      queueMicrotask(() => {
+        results.push(
+          (async () => {
+            const state = (await c.app.inject({ method: 'GET', url: '/api/state', headers: AUTH })).json() as {
+              layout: { tabs: Array<{ id: string; kind: string }>; panes: Array<{ id: string; tabId: string }> };
+              sessions: Array<{ paneId: string }>;
+            };
+            const terminalTabs = new Set(state.layout.tabs.filter((t) => t.kind === 'terminal').map((t) => t.id));
+            const occupied = new Set(state.sessions.map((s) => s.paneId));
+            const free = state.layout.panes.filter((p) => terminalTabs.has(p.tabId) && !occupied.has(p.id) && !asked.has(p.id));
+            let status = 0;
+            for (const pane of free) {
+              asked.add(pane.id);
+              const res = await c.app.inject({
+                method: 'POST',
+                url: '/api/sessions',
+                headers: AUTH,
+                payload: { paneId: pane.id, kind: 'shell' },
+              });
+              status = res.statusCode;
+            }
+            return status;
+          })(),
+        );
+      });
+    });
+    return results;
+  }
+
+  it('POST /api/tasks { agent }: o agente fica com o painel e o shell da restauração leva 409', async () => {
+    core = newCore();
+    const c = core;
+    fakeClaude(c);
+    const repo = makeRepo();
+    const shells = restoreLikeClient(c);
+
+    const task = await createTask(c, { repoPath: repo, name: 'fora-da-ui', agent: 'claude' });
+
+    expect(task.statusCode).toBe(201);
+    expect(task.body.session).toBeDefined();
+    expect(c.deps.sessions.byPane(task.body.pane.id)?.kind).toBe('agent');
+    const statuses = (await Promise.all(shells)).filter((s) => s !== 0);
+    expect(statuses.length).toBeGreaterThan(0);
+    expect(statuses.every((s) => s === 409)).toBe(true);
+  }, 60_000);
+
+  it('POST /api/workspaces { agent }: mesmo contrato, numa chamada só', async () => {
+    core = newCore();
+    const c = core;
+    fakeClaude(c);
+    const cwd = notRepoTree();
+    const shells = restoreLikeClient(c);
+
+    const res = await c.app.inject({ method: 'POST', url: '/api/workspaces', headers: AUTH, payload: { cwd, agent: 'claude' } });
+
+    expect(res.statusCode).toBe(201);
+    const body = res.json() as TaskBody;
+    expect(body.session).toBeDefined();
+    expect(c.deps.sessions.byPane(body.pane.id)?.kind).toBe('agent');
+    const statuses = (await Promise.all(shells)).filter((s) => s !== 0);
+    expect(statuses.length).toBeGreaterThan(0);
+    expect(statuses.every((s) => s === 409)).toBe(true);
+  }, 60_000);
+
+  it('agente que não sobe solta a reserva: o painel aceita o shell depois', async () => {
+    core = newCore();
+    const c = core;
+    fakeClaude(c);
+    c.deps.adapters.claude.available = async () => ({ ok: false, reason: 'claude não encontrado no PATH' });
+    const repo = makeRepo();
+
+    const task = await createTask(c, { repoPath: repo, name: 'sem-claude', agent: 'claude' });
+
+    expect(task.statusCode).toBe(201);
+    expect(task.body.session).toBeUndefined();
+    expect(c.isPaneCreating(task.body.pane.id)).toBe(false);
+    const shell = await c.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: AUTH,
+      payload: { paneId: task.body.pane.id, kind: 'shell' },
+    });
+    expect(shell.statusCode).toBe(201);
   }, 60_000);
 });

@@ -1,6 +1,16 @@
 import Database from 'better-sqlite3';
-import type { Language } from '@bridge/shared';
-import type { LayoutNode, Notification, Pane, QuotaSnapshot, Repo, Tab, UsageLimitWindow, Workspace } from './model.js';
+import { sep } from 'node:path';
+import { AGY_WINDOW_PREFIX, limitAgent, type Language } from '@bridge/shared';
+import type {
+  LayoutNode,
+  Notification,
+  Pane,
+  QuotaSnapshot,
+  Repo,
+  Tab,
+  UsageLimitWindow,
+  Workspace,
+} from './model.js';
 import { windowLabel } from './usage/limits.js';
 
 /** Onde a varredura de transcripts parou em UM arquivo (ver `usagePoller.ts`). */
@@ -33,7 +43,7 @@ export interface UsageDailyRow {
   model: string;
   project: string;
   /** `main` = conversa principal; `subagents` = os subagentes dela. */
-  source: 'main' | 'subagents';
+  source: 'main' | 'subagents' | 'antigravity';
   input: number;
   output: number;
   /** Escrita de cache com TTL de 5 minutos (o default do Claude Code). */
@@ -124,8 +134,12 @@ export interface Db {
     /** Todos os marcadores — o poller compara `size`/`mtime` com o disco. */
     listFiles(): UsageFileState[];
     setFileState(state: UsageFileState): void;
-    /** Quantos transcripts já foram varridos (linha do estado vazio do painel). */
-    fileCount(): number;
+    /**
+     * Quantos transcripts já foram varridos (linha do estado vazio do painel).
+     * Com `prefix` (a raiz de um agente), só os que moram embaixo dela — o
+     * Claude e o Antigravity dividem a tabela (0.22.0).
+     */
+    fileCount(prefix?: string): number;
     /**
      * SOMA os deltas nos baldes do dia (upsert com `+`). Uma transação só: um
      * lote de mil linhas não pode virar mil commits no meio de um turno.
@@ -206,7 +220,14 @@ interface UsageDailyDbRow {
   cost: number | null;
   messages: number;
 }
-interface UsageLimitRow { window: string; used_pct: number; resets_at: number | null; seen_at: number }
+interface UsageLimitRow {
+  window: string;
+  used_pct: number;
+  resets_at: number | null;
+  seen_at: number;
+  group_label: string | null;
+  ord: number | null;
+}
 
 function repoFromRow(row: RepoRow): Repo {
   return { id: row.id, path: row.path, name: row.name, trustFilters: row.trust_filters === 1 };
@@ -304,6 +325,18 @@ function dropUnknownTabs(raw: Database.Database): void {
   }
 }
 
+/**
+ * Migração idempotente de `usage_limits` (0.22.0, limites do Antigravity).
+ * Mesmo padrão dos de cima: o `PRAGMA table_info` é o guarda do `ALTER
+ * TABLE`. Banco de versão anterior sobe com as duas colunas nulas — as janelas
+ * do Claude não têm grupo, e `ord` nulo só some na próxima foto.
+ */
+function addMissingUsageLimitColumns(raw: Database.Database): void {
+  const existing = new Set((raw.pragma('table_info(usage_limits)') as { name: string }[]).map((c) => c.name));
+  if (!existing.has('group_label')) raw.exec('ALTER TABLE usage_limits ADD COLUMN group_label TEXT');
+  if (!existing.has('ord')) raw.exec('ALTER TABLE usage_limits ADD COLUMN ord INTEGER');
+}
+
 function addMissingPaneColumns(raw: Database.Database): void {
   const existing = new Set((raw.pragma('table_info(panes)') as { name: string }[]).map((c) => c.name));
   if (!existing.has('last_kind')) raw.exec('ALTER TABLE panes ADD COLUMN last_kind TEXT');
@@ -396,7 +429,11 @@ function createUsageTables(raw: Database.Database): void {
       "window" TEXT PRIMARY KEY,
       used_pct REAL NOT NULL,
       resets_at INTEGER,
-      seen_at INTEGER NOT NULL
+      seen_at INTEGER NOT NULL,
+      -- Antigravity (0.22.0): o grupo de modelos da janela e a posicao dela no
+      -- payload do /usage, que e a ordem de exibicao.
+      group_label TEXT,
+      ord INTEGER
     );
   `);
 }
@@ -501,6 +538,7 @@ export function openDb(path: string | ':memory:'): Db {
   addMissingWorkspaceColumns(raw);
   dropUnknownTabs(raw);
   addMissingPaneColumns(raw);
+  addMissingUsageLimitColumns(raw);
   // Depois do ALTER acima: a coluna precisa existir pra ser carimbada.
   rescueOrphanAgentPanes(raw);
 
@@ -873,24 +911,35 @@ export function openDb(path: string | ':memory:'): Db {
    * A lista VAZIA nao chega aqui — e desde 16/09/2026 nao ha caminho que
    * apague tudo: a ultima foto fica, e `settleLimits` a zera quando a janela
    * renova (ver `noteLimits`).
+   *
+   * Desde a 0.22.0 a foto é POR AGENTE: a do Claude (statusline) e a do
+   * Antigravity (`/usage`) chegam em momentos diferentes, e o apagar só alcança
+   * as janelas do mesmo dono da foto — senão cada uma apagaria a outra. O dono
+   * sai do prefixo da chave (`limitAgent`), e a foto inteira é de um agente só.
    */
   const setLimitsTx = raw.transaction((limits: UsageLimitWindow[]) => {
     const stmt = raw.prepare(
-      `INSERT INTO usage_limits ("window", used_pct, resets_at, seen_at)
-       VALUES (@window, @used_pct, @resets_at, @seen_at)
-       ON CONFLICT("window") DO UPDATE SET used_pct = @used_pct, resets_at = @resets_at, seen_at = @seen_at`,
+      `INSERT INTO usage_limits ("window", used_pct, resets_at, seen_at, group_label, ord)
+       VALUES (@window, @used_pct, @resets_at, @seen_at, @group_label, @ord)
+       ON CONFLICT("window") DO UPDATE SET used_pct = @used_pct, resets_at = @resets_at, seen_at = @seen_at,
+         group_label = @group_label, ord = @ord`,
     );
-    for (const limit of limits) {
+    limits.forEach((limit, ord) => {
       stmt.run({
         window: limit.window,
         used_pct: limit.usedPct,
         resets_at: limit.resetsAt ?? null,
         seen_at: limit.seenAt,
+        group_label: limit.group ?? null,
+        ord,
       });
-    }
+    });
     const keep = limits.map((l) => l.window);
     const holes = keep.map(() => '?').join(', ');
-    raw.prepare(`DELETE FROM usage_limits WHERE "window" NOT IN (${holes})`).run(...keep);
+    const agy = limitAgent(limits[0]!) === 'antigravity' ? 1 : 0;
+    raw
+      .prepare(`DELETE FROM usage_limits WHERE "window" NOT IN (${holes}) AND (substr("window", 1, 4) = 'agy:') = ?`)
+      .run(...keep, agy);
   });
 
   function fileFromRow(row: UsageFileRow): UsageFileState {
@@ -910,7 +959,8 @@ export function openDb(path: string | ':memory:'): Db {
       day: row.day,
       model: row.model,
       project: row.project,
-      source: row.source === 'subagents' ? 'subagents' : 'main',
+      // Valor desconhecido (banco de versão futura) cai em `main`, como antes.
+      source: row.source === 'subagents' || row.source === 'antigravity' ? row.source : 'main',
       input: row.input,
       output: row.output,
       cacheWrite: row.cache_write,
@@ -940,8 +990,15 @@ export function openDb(path: string | ':memory:'): Db {
         skipped_lines: state.skippedLines ?? 0,
       });
     },
-    fileCount() {
-      return (raw.prepare('SELECT COUNT(*) AS n FROM usage_files').get() as { n: number }).n;
+    fileCount(prefix) {
+      if (prefix === undefined) {
+        return (raw.prepare('SELECT COUNT(*) AS n FROM usage_files').get() as { n: number }).n;
+      }
+      // `instr(...) = 1` e não `LIKE`: caminho do Windows tem `_` e `%`, que o
+      // `LIKE` leria como curinga. O separador no fim impede `C:\x` de casar
+      // com `C:\xy\…`.
+      const root = prefix.endsWith(sep) ? prefix : prefix + sep;
+      return (raw.prepare('SELECT COUNT(*) AS n FROM usage_files WHERE instr(path, ?) = 1').get(root) as { n: number }).n;
     },
     addDaily(rows) {
       if (rows.length === 0) return;
@@ -956,7 +1013,9 @@ export function openDb(path: string | ':memory:'): Db {
       raw.exec('DELETE FROM usage_daily; DELETE FROM usage_files;');
     },
     limits(lang) {
-      const rows = raw.prepare('SELECT * FROM usage_limits').all() as UsageLimitRow[];
+      // `ord` é a ordem do `/usage` do Antigravity; o `sortWindows` é estável
+      // e preserva esta ordem entre as janelas `agy:`.
+      const rows = raw.prepare('SELECT * FROM usage_limits ORDER BY ord').all() as UsageLimitRow[];
       return rows.map((row) => ({
         window: row.window,
         // O rótulo é DERIVADO da chave, não persistido: uma janela nova
@@ -966,6 +1025,8 @@ export function openDb(path: string | ':memory:'): Db {
         usedPct: row.used_pct,
         resetsAt: undef(row.resets_at),
         seenAt: row.seen_at,
+        ...(row.window.startsWith(AGY_WINDOW_PREFIX) ? { agent: 'antigravity' as const } : {}),
+        ...(row.group_label ? { group: row.group_label } : {}),
       }));
     },
     setLimits(limits) {

@@ -48,6 +48,20 @@ describe('eventAllowed (R7)', () => {
     expect(eventAllowed('pty.exit', filter)).toBe(false);
   });
 
+  /**
+   * O `bridge ask` conecta com `?events=script` pra acompanhar o
+   * roteiro sem receber o volume do PTY. O filtro é por PREFIXO, então
+   * `script` já valia — este caso existe pra ninguém "otimizar" a lista de
+   * prefixos pra um conjunto fechado e derrubar o acompanhamento do roteiro
+   * sem perceber.
+   */
+  it('o prefixo `script` pega os dois eventos do roteiro', () => {
+    expect(eventAllowed('script.step', ['script'])).toBe(true);
+    expect(eventAllowed('script.finished', ['script'])).toBe(true);
+    expect(eventAllowed('pty.data', ['script'])).toBe(false);
+    expect(eventAllowed('script.step', ['session'])).toBe(false);
+  });
+
   it('prefixo exato também casa (sem ponto)', () => {
     expect(eventAllowed('layout.changed', ['layout.changed'])).toBe(true);
     expect(eventAllowed('layout', ['layout'])).toBe(true);

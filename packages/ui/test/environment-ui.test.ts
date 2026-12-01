@@ -60,6 +60,7 @@ describe('menuItems — "Ambiente"', () => {
     // é que sem lista de ambientes não existe entrada "Ambiente".
     expect(labels).toEqual([
       'Novo Claude Code',
+      'Novo Antigravity',
       'Novo terminal',
       'Permitir acesso fora do repositório',
       'Abrir no Explorer',

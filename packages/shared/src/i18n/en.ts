@@ -67,6 +67,8 @@ export const en = {
   'core.erro.semAgente': 'no agent given',
   'core.erro.agenteDesconhecido': 'unknown agent: {agente}',
   'core.erro.agenteIndisponivel': 'Agent unavailable',
+  'core.erro.agyNotInstalled': 'Antigravity (agy) is not installed',
+  'core.erro.invalidAgent': 'invalid agent: {agente}',
   'core.erro.cwdInexistente': 'folder does not exist: {cwd}',
   'core.erro.cwdInvalido': 'cwd is invalid or does not exist',
   'core.erro.informeCwd': 'pass cwd',
@@ -92,6 +94,9 @@ export const en = {
   'core.erro.invalido': 'invalid',
   'core.erro.informeAmbienteOuCrossAccess': 'pass environment and/or crossAccess',
   'core.erro.comandoInicialInvalido': 'command with a control character or a shell separator',
+  'core.erro.roteiroEmCurso': 'a script is already running in this session',
+  'core.erro.roteiroNaoAgente': 'this session has no agent to receive a script',
+  'core.erro.roteiroPrompt': 'prompt cannot contain a line break',
   'core.erro.recap.semResume': 'this session did not ask to resume any conversation',
   'core.erro.recap.semTranscript': 'the previous conversation transcript is no longer on disk',
   'core.erro.recap.vazio': 'no usable text left in the previous conversation transcript',
@@ -155,6 +160,7 @@ export const en = {
   'core.notificacao.permissao': 'Permission: {detalhe}',
   'core.notificacao.permissaoSolicitada': 'Permission requested',
   'core.notificacao.loopStop': 'Stuck in a Stop loop',
+  'core.notificacao.parouSemTerminar': 'Stopped without finishing the turn',
 
   // ------------------------------------------- CORE — session line `detail`
   'core.sessao.detalhe.pensando': 'thinking…',
@@ -231,7 +237,7 @@ export const en = {
   'sidebar.filtros.rotulo': '⚠ filters',
   'sidebar.filtros.titulo':
     'This repository declares git filters (clean/smudge). Until you trust them, Bridge runs no git that touches file content — hence no +N ~M. Use the workspace "⋯" menu.',
-  'sidebar.hospedada.titulo': 'Claude Code running inside this shell',
+  'sidebar.hospedada.titulo': '{agente} running inside this shell',
   'sidebar.hospedada.detalhe': 'in the shell',
   'sidebar.sessao.agente': 'agent',
   'sidebar.sessao.saida': 'exit {codigo}',
@@ -334,6 +340,8 @@ export const en = {
   'menu.escopo.permitir.titulo': 'sessions in this workspace can read and write anywhere',
   'menu.novoClaude': 'New Claude Code',
   'menu.novoClaude.titulo': 'opens a new tab in this workspace with a Claude Code',
+  'menu.novoAntigravity': 'New Antigravity',
+  'menu.novoAntigravity.titulo': 'opens a new tab in this workspace with an Antigravity',
   'menu.novoTerminal': 'New terminal',
   'menu.novoTerminal.titulo': 'opens a new tab in this workspace with a shell',
   'menu.explorer': 'Open in Explorer',
@@ -358,8 +366,12 @@ export const en = {
   'pane.vazio.shell.titulo': 'Open a shell in this pane (Enter)',
   'pane.vazio.claude': 'Open Claude Code',
   'pane.vazio.claude.titulo': 'Start Claude Code in this pane (Ctrl+Shift+C)',
+  'pane.vazio.antigravity': 'Open Antigravity',
+  'pane.vazio.antigravity.titulo': 'Start Antigravity in this pane (Ctrl+Shift+A)',
   'pane.vazio.fechar': 'Close pane',
   'pane.vazio.fechar.titulo': 'Close this pane (Ctrl+Shift+X)',
+  'pane.vazio.fila': 'in the scheduler queue (position {n})',
+  'pane.vazio.fila.titulo': 'This pane already has an agent queued: it starts on its own when its turn comes. "Launch now", in the sidebar, skips the queue; closing the pane cancels the request.',
 
   // ------------------------------------- UI — status, confirmations, prompts
   'actions.semPainel.dividir': 'No pane to split',
@@ -554,6 +566,7 @@ export const en = {
   'settings.atalhos.acao.notificacoesPular': 'Jump to unread',
   'settings.atalhos.acao.notificacoesPainel': 'Notifications panel',
   'settings.atalhos.acao.agenteClaude': 'Claude Code in the pane',
+  'settings.atalhos.acao.antigravity': 'Antigravity in the pane',
   'settings.atalhos.acao.sidebarAlternar': 'Toggle sidebar',
   'settings.atalhos.acao.configuracoesAbrir': 'Open settings',
   'settings.atalhos.acao.usoAbrir': 'Open the usage panel',
@@ -574,9 +587,14 @@ export const en = {
     'Minimized, Bridge starts with the core and the sessions already up, but with no window: it appears when you click the tray icon, on the',
   'settings.sistema.nota.parte2': 'menu item, or when you click a notification.',
   'settings.sistema.mostrar': 'Show',
+  'settings.sistema.versao': 'Bridge {versao}',
 
   // ---------------------------------------------- UI — usage panel and limits
   'uso.semPreco': 'no price',
+  'uso.agente.claude': 'Claude',
+  'uso.agente.antigravity': 'Antigravity',
+  'uso.agy.semLimites': 'No Antigravity limit data yet.',
+  'uso.agy.vazio': 'No Antigravity usage found in {home}.',
   'uso.janela.cincoHoras': '5-hour limit',
   'uso.janela.semana': 'Weekly limit',
   'uso.janela.curta.cincoHoras': '5h',
@@ -637,6 +655,7 @@ export const en = {
   'uso.rescan.pronto': 'Done: {arquivos} files, {mensagens} messages, {dias} with usage.',
   'uso.limite.atingido': 'usage limit reached · {reset}',
   'uso.limite.atingidoSemReset': 'usage limit reached ({janela})',
+  'uso.limite.atingidoGrupo': 'usage limit reached ({grupo}) · {reset}',
   'uso.limite.titulo': '{janela}: {pct}% of your quota. This is YOUR usage limit — it resets.',
   'uso.semLimites.rotulo': 'No 5h or weekly limits',
   'uso.semLimites.nota':
@@ -679,6 +698,7 @@ export const en = {
   'uso.painel.reler': 'Reread transcripts',
   'uso.painel.lendoDe': 'Reading from {home}.',
   'uso.painel.intervalo': 'Range',
+  'uso.painel.agente': 'Agent',
   'uso.painel.grafico.dica': 'last 30 days · blue bar = selected range',
   'uso.painel.grafico.dicaJanela': '{de} to {ate} · blue bar = selected range',
   'uso.painel.periodo.navegacao': 'Move between periods',
@@ -699,6 +719,7 @@ export const en = {
   'uso.painel.tabela.tokens': 'Tokens',
   'uso.painel.tabela.tokens.titulo': 'input + output + cache',
   'uso.painel.tabela.custo': 'Cost',
+  'uso.painel.tabela.grupo': 'Quota',
   'uso.painel.tabela.total': 'Total',
   'uso.painel.configuracoesUso': 'Settings → Usage',
   'uso.painel.semPreco.um': 'its messages count toward the totals, the cost does not.',
@@ -722,28 +743,28 @@ export const en = {
   'pane.fechar.titulo': 'Close pane (Ctrl+Shift+X)',
   'pane.fechar.nascendo': 'A session is starting in this pane — wait for it to appear',
   'pane.saida.enter': 'reopens a shell',
-  'pane.saida.claude': 'Claude again',
+  'pane.saida.agente': '{agente} again',
 
   // ------------------------------------------------ UI — reopen with context
-  'recap.faixa': 'The previous conversation was not resumed (Claude opened a new session).',
+  'recap.faixa': 'The previous conversation was not resumed ({agente} opened a new session).',
   'recap.reabrir': 'Reopen with context',
-  'recap.reabrir.titulo': 'Builds an automatic summary of the previous transcript and writes it into the Claude Code prompt',
+  'recap.reabrir.titulo': 'Builds an automatic summary of the previous transcript and writes it into the {agente} prompt',
   'recap.ignorar': 'Dismiss',
   'recap.ignorar.titulo': 'Hides this notice; nothing is written to the terminal',
   'recap.prompt.prefixo': 'Context from the previous session (automatic Bridge summary): ',
   'recap.prompt.sufixo': ' — Pick up where you left off.',
   'recap.erro': "Couldn't build the summary of the previous conversation: {detalhe}",
-  'recap.enviado': 'Summary of the previous conversation sent to Claude Code ({n} characters).',
+  'recap.enviado': 'Summary of the previous conversation sent to {agente} ({n} characters).',
 
   // ------------------------------------------------------- UI — restore
-  'restore.faixa.dica': 'previous session was Claude Code · Ctrl+Shift+C to start it again',
-  'restore.faixa.retomando': 'resuming the previous Claude Code session',
-  'restore.faixa.retomandoId': 'resuming the previous Claude Code session · {id}',
+  'restore.faixa.dica': 'previous session was {agente} · {atalho} to start it again',
+  'restore.faixa.retomando': 'resuming the previous {agente} session',
+  'restore.faixa.retomandoId': 'resuming the previous {agente} session · {id}',
   'restore.faixa.dispensar': 'Dismiss notice',
   'restore.faixa.dispensar.titulo': 'Hides this notice; the terminal is unchanged',
   'restore.erro.umPainel': "Couldn't reopen the shell in one pane",
   'restore.erro.variosPaineis': "Couldn't reopen {n} panes",
-  'restore.erro.resume': "Couldn't resume Claude Code: {detalhe}",
+  'restore.erro.resume': "Couldn't resume {agente}: {detalhe}",
 
   // ------------------------------------------------------------ UI — dialogs
   'dialog.cancelar': 'Cancel',
@@ -781,12 +802,16 @@ export const en = {
   'dialog.task.branch': 'branch: {branch}',
   'dialog.task.branch.vazio': 'branch: —',
   'dialog.task.nomeInvalido': 'invalid name: nothing is left after normalizing',
-  'dialog.task.subirClaude': 'Start Claude Code in the first pane',
+  'dialog.task.subirClaude': 'Start an agent in the first pane',
   'dialog.task.criar': 'Create task',
   'dialog.task.erro.existe': 'A task with that name already exists',
   'dialog.task.erro.naoERepo': 'The chosen folder is not a git repository',
   'dialog.task.detect.naoERepo': 'not a git repository',
   'dialog.task.aviso.claudeNaoSubiu': "Task created, but Claude didn't start — open it with Ctrl+Shift+C",
+  'dialog.task.aviso.antigravityNaoSubiu': "Task created, but Antigravity didn't start — open it with Ctrl+Shift+A",
+  'dialog.task.agente': 'Agent',
+  'dialog.task.agente.claude': 'Claude Code',
+  'dialog.task.agente.antigravity': 'Antigravity',
 
   // ------------------------------------------------- UI — notifications panel
   'notifications.titulo': 'Notifications',
@@ -821,11 +846,18 @@ export const en = {
   'cli.erro.semCore': 'Bridge is not open (instance.json missing or core dead)',
   'cli.erro.flagDesconhecida': 'unknown flag: --{flag}',
   'cli.erro.comandoDesconhecido':
-    'unknown command: {comando} — use notify, list, focus, new, task, resume, send, status, usage or watch',
+    'unknown command: {comando} — use notify, list, focus, new, task, resume, send, ask, status, usage or watch',
   'cli.erro.comandoNenhum': '(none)',
   'cli.uso.notify': 'usage: bridge notify "text" [--session <id>] (or -- "--text")',
   'cli.uso.focus': 'usage: bridge focus <sessionId|workspace>',
   'cli.uso.send': 'usage: bridge send <sessionId> "text" (or -- "--text")',
+  'cli.uso.ask':
+    'usage: bridge ask [--agent claude|antigravity|agy] [--session <id>] [--new] [--workspace <name|id>] [--split v|h] [<sessionId>] "request" (or -- "--request")',
+  'cli.ask.semPrompt': 'bridge ask needs a prompt',
+  'cli.ask.agenteInvalido': 'invalid agent: {valor} — use claude, antigravity or agy',
+  'cli.ask.semResposta': 'the agent finished without a text reply (session {sessionId})',
+  'cli.ask.abortado': 'script aborted ({motivo}) after {passos} steps',
+  'cli.ask.cabecalho': '[{sessionId} · {agent}]\n{texto}',
   'cli.uso.task': 'usage: bridge task <new|merge|rm> ...',
   'cli.uso.taskNew': 'usage: bridge task new <repo> <name> [--base <branch>] [--no-agent]',
   'cli.uso.taskMerge': 'usage: bridge task merge <workspace> [--no-ff]',
@@ -945,12 +977,13 @@ Usage: bridge <command> [arguments] [--json]
   bridge notify "text" [--session <id>]      notify the owner from the current session
   bridge list                                sessions: id, workspace, state, detail, age
   bridge focus <sessionId|workspace>         raise the window and focus the session
-  bridge new [--agent claude] [--cwd <folder>] [--workspace <id>] [--split v|h] [--env <environment>]
-  bridge task new <repo> <name> [--base <branch>] [--no-agent]
+  bridge new [--agent claude|antigravity|agy] [--cwd <folder>] [--workspace <id>] [--split v|h] [--env <environment>]
+  bridge task new <repo> <name> [--base <branch>] [--no-agent] [--agent claude|antigravity|agy]
   bridge task merge <workspace> [--no-ff]    ff-only by default
   bridge task rm <workspace>
   bridge resume [paneId]                     resume the agent conversation in the pane
   bridge send <sessionId> "text"             write to the session stdin (the CLI adds the \\r)
+  bridge ask [--agent claude|antigravity|agy] "prompt"   ask the agent and print the answer
   bridge status                              core alive? port, version, sessions
   bridge usage [--range day|week|month|year] [--anchor YYYY-MM-DD]
                                              usage, estimated cost and limits

@@ -24,7 +24,7 @@ truth.
          ┌───────────────────────┐      │
          │ ui (packages/ui)      │      │   ┌──────────────────────────┐
          │ React + xterm.js      │      └───┤ shim bridge-hook.cjs     │
-         │ served by the core    │          │ called by Claude Code's  │
+         │ served by the core    │          │ called by each agent's   │
          └───────────────────────┘          │ hooks, per session       │
                                             └──────────────────────────┘
 ```
@@ -74,6 +74,37 @@ The shim is plain Node, no dependencies, and always exits with code 0: a
 core that's down should never be able to take down the agent someone's
 working with.
 
+**A second adapter: Antigravity (0.22.2).** `adapters/antigravity.ts`
+implements the same `AgentAdapter` contract for `agy`, Antigravity's CLI, and
+the sidebar treats both agents alike. What differs is how the hooks arrive.
+Claude Code takes `--settings <file>` per session; `agy` reads ONE global
+`~/.gemini/config/hooks.json` and has no per-session settings. So the core
+writes that file (only the `bridge` key; atomic; an unreadable original is
+kept as `hooks.json.bridge-bak`) plus a `bridge-hook.cmd` wrapper beside it,
+and the hook line carries the token `@env` instead of a session id: the shim
+takes the id from `BRIDGE_SESSION`, which every Bridge PTY exports and `agy`
+inherits. An `agy` started outside Bridge has no such variable and gets the
+neutral answer at once. The route checks the payload's format against the
+session's agent (`session_id` is Claude's, `conversationId` is `agy`'s) and
+ignores a mismatch, so an `agy -p` run from a Claude Code's Bash can't touch
+the Claude session. The events map like this:
+
+| `agy` hook | State | Note |
+| --- | --- | --- |
+| `PreInvocation` | `running` | start of a turn; detail "thinking…" |
+| `PreToolUse` | `running` | detail = tool + argument; `ask_question` becomes `needs-input` + notification; the answer is `{"decision":"ask"}` (never `allow`), or a `deny` from the scope guard |
+| `PostToolUse`, `PostInvocation` | `running` | clears the tool detail |
+| `Stop` | `done`, `idle` or `stuck` | `USER_CANCELED` → `idle`; an error or a budget ceiling → `stuck`; `fullyIdle: false` (a background task is still going) → `running` |
+
+The "Run this command?" dialog fires no hook, so `agyPermission.ts`
+recognizes it from the screen, matching the command the `PreToolUse`
+announced against the one drawn, and `core.ts` marks the session
+`needs-input` with the detail "waiting for permission" (`Session.question`
+with `kind: 'permission'`; see `question.ts`). The core only watches: it
+never types an answer. Every other hook field a session needs comes from the
+payload (`conversationId` → the resume id, `transcriptPath`) and from `agy`'s
+own files (`conversation_summaries.db` for the conversation's subject).
+
 Besides the hooks, any panel can notify via OSC 9 / 777 / 99 sequences
 read from the PTY stream, or via `bridge notify "text"` — agent-agnostic
 channels that flag the notification without touching `state`.
@@ -107,6 +138,14 @@ open inside it. `kind` stays `'shell'` and `agent` stays absent: what
 answers "which agent is this" is `hosted.agent`, and it's the
 `hosted?.agent ?? agent` rule the UI uses for the label — see the
 `adapters/hosted.ts` module in the table below.
+
+`agent` is `'claude'` or `'antigravity'` (`AgentId` also lists two stubs,
+`codex` and `gemini`, with no adapter yet). The 0.22.2 session also carries
+`title` (the conversation's subject, from the terminal title or `agy`'s
+summaries database), `question` (a pending question or permission, in memory),
+`tag` (`'bridge-ask'` on the reviewer pane a `bridge ask` opened, the only
+session the next `ask` reuses) and `transcriptPath` (from every `agy` hook).
+All of them live in memory, like `hosted`.
 
 **Panel ↔ session is 1:1** (ADR-005): a panel hosts at most one live
 session. Requesting a second returns `409`; if the one there already
@@ -153,6 +192,22 @@ transcript: size, mtime, offset, last dedupe key, and a fingerprint of
 the first 512 bytes), `usage_daily` (counts by day × model × project ×
 origin, with an upsert that ADDS), and `usage_limits` (the latest window
 snapshot).
+
+**Antigravity feeds the same two tables, from its own sources.** `agy` keeps
+its quota off the disk, so `usage/agyLimits.ts` runs `agy -p "/usage"
+--output-format json` (no model turn; 25 s ceiling, one read in flight, at
+most one per 60 s unless forced) at startup, on an `agy` session's `Stop`,
+every 5 minutes while one is alive, and on `POST /api/usage/limits/refresh`.
+Each bucket becomes a window keyed `agy:<bucket id>` with its quota `group`,
+stored in `usage_limits` beside Claude's; a failed read keeps the last
+snapshot. Consumption is read from `agy`'s `transcript_full.jsonl`
+(`usage/agyTranscripts.ts`): the tokens sit in the `PLANNER_RESPONSE` lines,
+the model in the last `<USER_SETTINGS_CHANGE>` before the answer, the project
+in `conversation_summaries.db`. `GET /api/usage?agent=` selects which of the
+two the report covers (`claude` by default), the cost of an Antigravity row is
+always empty, and the panel adds the "Quota" column. The probe spawns `agy`
+without `windowsHide` (it would allocate a console per call) and with
+`AGY_CLI_DISABLE_AUTO_UPDATE=true`, so nothing flashes on screen.
 
 **Three decisions that explain the rest of the module:**
 
@@ -385,7 +440,7 @@ no `@electron/rebuild`.
   (`settingsModel.ts`, `sidebarModel.ts`, `usage/aggregate.ts`) and
   testing that, not the component.
 - **Playwright + real Electron** (`packages/shell/test/e2e.spec.ts`,
-  `npm run e2e`): 17 scenarios with a real core, PTY, and window; at the
+  `npm run e2e`): 16 scenarios with a real core, PTY, and window; at the
   end of each one it checks that no process was left behind. Only the
   `resume` scenario spins up a real Claude Code; the others that need an
   agent use a fake `claude.cmd` at the front of the `PATH`, because
@@ -398,7 +453,12 @@ no `@electron/rebuild`.
 
 | Want to touch… | Start with |
 | --- | --- |
-| agent state, hooks | `packages/core/src/adapters/claude.ts` |
+| agent state, hooks | `packages/core/src/adapters/claude.ts` (Claude Code) and `adapters/antigravity.ts` (Antigravity) |
+| Antigravity's hooks file, wrapper and the peer-review skill | `packages/core/src/adapters/antigravity.ts` (`ensureAntigravityBridgeHooks`) + `adapters/peerSkill.ts`; the shim's `@env` branch in `packages/core/bin/bridge-hook.cjs` |
+| a pending question or permission (`Session.question`) | `packages/core/src/question.ts` + `agyPermission.ts` |
+| Antigravity limits and tokens | `packages/core/src/usage/agyLimits.ts` + `usage/agyTranscripts.ts`; in the UI, `usageModel.ts` (`sidebarAgyWindows`) + `components/usage/` |
+| `bridge ask` | `packages/cli/src/commands.ts` (`cmdAsk`) + the `GET /api/sessions/:id/reply` route and `recap.ts` |
+| the agent's mark | `packages/ui/src/components/sidebar/AgentMark.tsx` |
 | HTTP routes | `packages/core/src/api/routes.ts` + `schemas.ts` |
 | PTY, scrollback, backpressure | `packages/core/src/pty.ts` |
 | panel tree | `packages/core/src/layout.ts` |

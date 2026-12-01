@@ -21,8 +21,13 @@ below.
   today.
 - **Node.js 22+** on `PATH`.
 - **Git**, with a real repository to exercise the worktree routes.
-- Optional, for touching the adapter: **Claude Code** (`claude` on
-  `PATH`).
+- Optional, for touching the adapters: **Claude Code** (`claude` on
+  `PATH`) and/or **Antigravity**'s CLI (`agy`). The test suites need neither:
+  they run against fakes and never touch your real `~/.claude` or `~/.gemini`
+  (the `vitest.config.ts` files point `BRIDGE_ANTIGRAVITY_HOME`,
+  `BRIDGE_ANTIGRAVITY_BIN` and, in the core and the CLI,
+  `BRIDGE_CLAUDE_CONFIG_DIR` and `BRIDGE_GEMINI_CONFIG_DIR` at temp folders or
+  at nothing).
 
 ## Running it
 

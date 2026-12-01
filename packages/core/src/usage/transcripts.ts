@@ -80,7 +80,7 @@ export function projectsDir(home: string): string {
 export const MAX_TRANSCRIPT_DEPTH = 8;
 
 /** De onde o consumo veio: a conversa principal ou um subagente dela. */
-export type UsageSource = 'main' | 'subagents';
+export type UsageSource = 'main' | 'subagents' | 'antigravity';
 
 export interface TranscriptFile {
   path: string;
@@ -264,7 +264,7 @@ function count(value: unknown): number {
 }
 
 /** Igual ao `count`, mas distinguindo "ausente" de "zero" (o detalhe de cache). */
-function countOrUndefined(value: unknown): number | undefined {
+export function countOrUndefined(value: unknown): number | undefined {
   const n = asNumber(value);
   if (n === undefined) return undefined;
   if (!Number.isFinite(n) || n < 0 || n > MAX_TOKENS_PER_MESSAGE) return 0;
@@ -431,6 +431,12 @@ export interface ScanOptions {
   maxLineBytes?: number;
   /** Injetável pro teste medir a cedência; o default é `setImmediate`. */
   yieldToLoop?: () => Promise<void>;
+  /**
+   * O leitor de UMA linha completa. O default é o do Claude (`parseUsageLine`);
+   * o transcript do Antigravity tem outro formato e passa o dele (0.22.0) —
+   * o resto (fatias, teto de linha, offset) é o mesmo pros dois.
+   */
+  parseLine?: (line: string) => UsageEntry | undefined;
 }
 
 export interface ScanResult {
@@ -469,6 +475,7 @@ export async function scanTranscript(path: string, opts: ScanOptions = {}): Prom
   const maxBytes = opts.maxBytes ?? MAX_BYTES_PER_PASS;
   const maxLineBytes = opts.maxLineBytes ?? MAX_LINE_BYTES;
   const yieldToLoop = opts.yieldToLoop ?? defaultYield;
+  const parseLine = opts.parseLine ?? parseUsageLine;
   const entries: UsageEntry[] = [];
   const seen = new Set<string>();
   if (opts.lastKey) seen.add(opts.lastKey);
@@ -548,7 +555,7 @@ export async function scanTranscript(path: string, opts: ScanOptions = {}): Prom
             skippedLines += 1;
             continue;
           }
-          const entry = parseUsageLine(line);
+          const entry = parseLine(line);
           if (!entry) continue;
           if (seen.has(entry.key)) continue;
           seen.add(entry.key);

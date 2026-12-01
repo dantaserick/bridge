@@ -1,8 +1,15 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BridgeEvent } from '../src/events.js';
 import { EventBus } from '../src/events.js';
 import { Sessions } from '../src/sessions.js';
 import { MAX_CONSECUTIVE_BLOCKED_STOPS } from '../src/model.js';
+
+// Os testes de `stateSince`/`since` congelam só o `Date` e avançam o relógio
+// na mão, em vez de separar dois timestamps com `setTimeout` real (o relógio
+// do Windows tem ~15 ms de granularidade).
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 function setup() {
   const bus = new EventBus();
@@ -50,11 +57,12 @@ describe('Sessions', () => {
     expect(sessions.byPane('nope')).toBeUndefined();
   });
 
-  it('apply com state muda stateSince e emite session.state', async () => {
+  it('apply com state muda stateSince e emite session.state', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const { events, sessions } = setup();
     const session = sessions.create({ paneId: 'pane_1', workspaceId: 'ws_1', kind: 'agent', agent: 'claude', cwd: 'C:\\projetos\\x' });
     const before = session.stateSince;
-    await new Promise((r) => setTimeout(r, 5));
+    vi.advanceTimersByTime(1000);
     const updated = sessions.apply(session.id, { state: 'running', detail: 'pensando…' });
     expect(updated?.state).toBe('running');
     expect(updated?.detail).toBe('pensando…');
@@ -197,6 +205,43 @@ describe('Sessions', () => {
  * é do domínio (a UI desenha o anel a partir dela), mas o `kind` continua
  * `shell`: quem hospeda não vira sessão de agente, nem na restauração.
  */
+describe('noteTitle — o assunto da conversa', () => {
+  it('tira o glifo do spinner, só muda quando o texto muda e o padrão apaga', () => {
+    const { sessions } = setup();
+    const s = sessions.create({ paneId: 'pane_1', workspaceId: 'ws_1', kind: 'agent', agent: 'claude', cwd: 'C:\\x' });
+    expect(sessions.noteTitle(s.id, '✳ Claude Code')).toBeUndefined();
+    expect(sessions.noteTitle(s.id, '◐ Revisão do parser')?.title).toBe('Revisão do parser');
+    expect(sessions.noteTitle(s.id, '◑ Revisão do parser')).toBeUndefined();
+    const nova = sessions.noteTitle(s.id, '✳ Claude Code');
+    expect(nova).toBeDefined();
+    expect(nova?.title).toBeUndefined();
+  });
+
+  it('título fora do formato do Claude (caminho do exe, `claude` cru) é ignorado sem apagar', () => {
+    const { sessions } = setup();
+    const s = sessions.create({ paneId: 'pane_1', workspaceId: 'ws_1', kind: 'agent', agent: 'claude', cwd: 'C:\\x' });
+    expect(sessions.noteTitle(s.id, 'C:\\WINDOWS\\SYSTEM32\\cmd.exe')).toBeUndefined();
+    expect(sessions.noteTitle(s.id, 'claude')).toBeUndefined();
+    expect(sessions.noteTitle(s.id, '✳ Parser')?.title).toBe('Parser');
+    expect(sessions.noteTitle(s.id, 'C:\\WINDOWS\\SYSTEM32\\cmd.exe')).toBeUndefined();
+    expect(sessions.get(s.id)?.title).toBe('Parser');
+  });
+
+  it('o fim da hospedagem apaga o assunto', () => {
+    const { sessions } = setup();
+    const s = sessions.create({ paneId: 'pane_1', workspaceId: 'ws_1', kind: 'shell', cwd: 'C:\\x' });
+    sessions.setHosted(s.id, 'claude');
+    expect(sessions.noteTitle(s.id, '✳ Parser')?.title).toBe('Parser');
+    expect(sessions.clearHosted(s.id)?.title).toBeUndefined();
+  });
+
+  it('shell puro não ganha assunto', () => {
+    const { sessions } = setup();
+    const s = sessions.create({ paneId: 'pane_1', workspaceId: 'ws_1', kind: 'shell', cwd: 'C:\\x' });
+    expect(sessions.noteTitle(s.id, 'C:\\Program Files\\PowerShell\\7\\pwsh.exe')).toBeUndefined();
+  });
+});
+
 describe('Sessions — hospedagem de agente numa sessão de shell', () => {
   function shell(sessions: Sessions, paneId = 'pane_1') {
     return sessions.create({ paneId, workspaceId: 'ws_1', kind: 'shell', cwd: 'C:\\projetos\\x' });
@@ -213,11 +258,12 @@ describe('Sessions — hospedagem de agente numa sessão de shell', () => {
     expect(sessions.get(session.id)?.hosted).toEqual(updated?.hosted);
   });
 
-  it('setHosted é idempotente: a segunda chamada não devolve nada e o `since` fica', async () => {
+  it('setHosted é idempotente: a segunda chamada não devolve nada e o `since` fica', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const { sessions } = setup();
     const session = shell(sessions);
     const since = sessions.setHosted(session.id, 'claude')?.hosted?.since;
-    await new Promise((r) => setTimeout(r, 5));
+    vi.advanceTimersByTime(1000);
     expect(sessions.setHosted(session.id, 'claude')).toBeUndefined();
     expect(sessions.get(session.id)?.hosted?.since).toBe(since);
   });

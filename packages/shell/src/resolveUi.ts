@@ -8,8 +8,9 @@ export interface UiTarget {
 const DEV_PORT = 5173;
 
 /**
- * A UI NUNCA é carregada de `file://`: o `/ws` do core recusa qualquer origem
- * fora de loopback e o token não pode viajar na query string. Em dev a página
+ * A UI NUNCA é carregada de `file://`: desde a 0.18.4 o core só aceita a
+ * origem EXATA da UI (`http://127.0.0.1:<porta do core>`, ou o Vite `:5173` em
+ * dev — `auth.ts`), e o token não pode viajar na query string. Em dev a página
  * vem do Vite (proxy pro core); empacotado, vem do próprio core via estático.
  */
 export function resolveUiOrigin(target: UiTarget): string {
