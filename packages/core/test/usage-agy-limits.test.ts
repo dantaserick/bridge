@@ -331,3 +331,65 @@ process.stdin.resume();`);
     expect(env?.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('true');
   }, 20_000);
 });
+
+/**
+ * 12/12/2026 — a porcentagem "voltava": cada Claude Code guarda a última
+ * resposta da API que ELE recebeu, e toda statusline redesenhada regrava a
+ * foto. Medido no banco: `seven_day` 62 → 47 → 62 em 8 s, mesmo `resets_at`.
+ * Dentro da mesma janela o uso só sobe; a foto menor é de uma sessão parada.
+ */
+describe('usage.noteLimits com sessões em fotos diferentes', () => {
+  const AGORA = 1_797_000_000_000;
+  function abre() {
+    const db = openDb(join(tmp(), 'bridge.db'));
+    const usage = createUsage({
+      db,
+      log: createLogger({ path: join(tmp(), 'core.log') }),
+      config: () => ({ dayBoundary: 'local', showCost: true, terminalStatusLine: false }),
+      claudeHome: tmp(),
+      language: () => 'pt-BR',
+      now: () => AGORA,
+    });
+    return { db, usage };
+  }
+  const foto = (rate: Record<string, { used_percentage: number; resets_at: number }>) =>
+    quotaFromPayload({ rate_limits: rate }, AGORA);
+  const pct = (u: ReturnType<typeof abre>['usage'], w: string) => u.limits().find((l) => l.window === w)?.usedPct;
+
+  it('mesma janela, percentual menor: é sessão parada, a foto maior fica', () => {
+    const { db, usage } = abre();
+    usage.noteLimits(foto({ seven_day: { used_percentage: 62, resets_at: 1_797_100_000 } }));
+    expect(usage.noteLimits(foto({ seven_day: { used_percentage: 47, resets_at: 1_797_100_000 } }))).toBeUndefined();
+    expect(pct(usage, 'seven_day')).toBe(62);
+    usage.noteLimits(foto({ seven_day: { used_percentage: 63, resets_at: 1_797_100_000 } }));
+    expect(pct(usage, 'seven_day')).toBe(63);
+    usage.stop();
+    db.close();
+  });
+
+  it('janela renovada (reset mais adiante) aceita o percentual menor', () => {
+    const { db, usage } = abre();
+    usage.noteLimits(foto({ seven_day: { used_percentage: 62, resets_at: 1_797_100_000 } }));
+    usage.noteLimits(foto({ seven_day: { used_percentage: 3, resets_at: 1_797_704_800 } }));
+    expect(pct(usage, 'seven_day')).toBe(3);
+    // E a sessão parada, ainda na janela antiga, não traz os 62 de volta.
+    usage.noteLimits(foto({ seven_day: { used_percentage: 62, resets_at: 1_797_100_000 } }));
+    expect(pct(usage, 'seven_day')).toBe(3);
+    usage.stop();
+    db.close();
+  });
+
+  it('foto sem uma janela que ainda não venceu não apaga essa janela', () => {
+    const { db, usage } = abre();
+    usage.noteLimits(
+      foto({
+        five_hour: { used_percentage: 30, resets_at: 1_797_100_000 },
+        seven_day: { used_percentage: 62, resets_at: 1_797_100_000 },
+      }),
+    );
+    usage.noteLimits(foto({ seven_day: { used_percentage: 62, resets_at: 1_797_100_000 } }));
+    expect(pct(usage, 'five_hour')).toBe(30);
+    usage.stop();
+    db.close();
+  });
+});

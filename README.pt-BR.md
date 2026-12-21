@@ -104,7 +104,7 @@ detalhes de build, empacotamento e teste estão em
 
 ## Status
 
-**0.22.2 — pré-release.** É o que o autor usa todo dia, na máquina dele, e
+**0.22.3 — pré-release.** É o que o autor usa todo dia, na máquina dele, e
 funciona; mas é uma versão pública recente, sem instalador assinado e sem
 bateria de testes em máquinas de outras pessoas. Espere arestas, e abra uma
 issue quando encontrar uma.

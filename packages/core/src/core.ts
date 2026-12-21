@@ -907,14 +907,13 @@ export function createCore(opts: CoreOptions = {}): Core {
   /**
    * casa: polling por spawn a cada 5 min — o `agy` não grava a
    * cota em disco; trocar por leitura de cache se ele passar a gravar. Só lê
-   * com sessão `agy` viva E cliente que recebe `usage.changed`; o throttle de
-   * 60 s do leitor segura o resto.
+   * com cliente que recebe `usage.changed`; o throttle de 60 s do leitor
+   * segura o resto. Sem exigir sessão `agy` viva: o `agy -p` rodado fora do
+   * Bridge gasta a mesma cota, e a foto ficava horas parada.
    */
   const agyLimitsTimer = setInterval(() => {
     if (deps.wsClients.usageClients <= 0) return;
-    // `hosted`: o `agy` aberto num shell do Bridge também é sessão `agy` viva.
-    const agyAlive = sessions.list().some((s) => s.state !== 'exited' && (s.hosted?.agent ?? s.agent) === 'antigravity');
-    if (!agyAlive) return;
+    if (!agyInstalled()) return;
     void agyLimits.read(false);
   }, AGY_LIMITS_POLL_MS);
   agyLimitsTimer.unref?.();

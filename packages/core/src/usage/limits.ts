@@ -178,6 +178,42 @@ export function limitsFromRateLimits(
   );
 }
 
+/** Folga entre dois `resets_at` da MESMA janela, em segundos. */
+const SAME_WINDOW_SLACK_S = 60;
+
+/**
+ * Junta a foto de UMA sessão com a última que o core guardou (12/12/2026).
+ *
+ * Cada Claude Code manda na statusline a última resposta da API que ELE
+ * recebeu, e sessão parada redesenha a statusline com número velho. Medido no
+ * banco: `seven_day` 62 → 47 → 62 em 8 s, com o mesmo `resets_at`. Regras:
+ * mesma janela, o uso só sobe; `resets_at` mais antigo é janela já renovada,
+ * fica a guardada; janela que a foto não traz fica até vencer.
+ *
+ * casa: máximo por janela; se a Anthropic baixar o uso no meio da janela, a
+ * barra só desce no próximo `resets_at`. Trocar por carimbo de hora da
+ * resposta da API se o payload passar a trazer um.
+ */
+export function mergeSessionLimits(
+  previous: UsageLimitWindow[],
+  next: UsageLimitWindow[],
+  now: number,
+): UsageLimitWindow[] {
+  const guardadas = new Map(previous.map((l) => [l.window, l]));
+  const merged = next.map((nova) => {
+    const old = guardadas.get(nova.window);
+    guardadas.delete(nova.window);
+    if (!old || old.resetsAt === undefined || nova.resetsAt === undefined) return nova;
+    if (nova.resetsAt < old.resetsAt - SAME_WINDOW_SLACK_S) return old;
+    if (nova.resetsAt <= old.resetsAt + SAME_WINDOW_SLACK_S && nova.usedPct < old.usedPct) return old;
+    return nova;
+  });
+  for (const old of guardadas.values()) {
+    if (old.resetsAt !== undefined && old.resetsAt * 1000 > now) merged.push(old);
+  }
+  return sortWindows(merged);
+}
+
 /**
  * Mudou o bastante pra avisar? Só `usedPct` e `resetsAt` contam — o `seenAt`
  * muda a cada statusline (várias vezes por segundo enquanto o turno roda), e

@@ -34,7 +34,7 @@ import {
   type PeriodQuery,
   type PeriodResolution,
 } from './aggregate.js';
-import { LIMITS_EMIT_MS, limitsChanged, limitsFromRateLimits, sortWindows } from './limits.js';
+import { LIMITS_EMIT_MS, limitsChanged, limitsFromRateLimits, mergeSessionLimits, sortWindows } from './limits.js';
 import { shouldEmitProgress, startProgress } from './progress.js';
 import { costOf, priceFor, resolvePricing, type PricingTable } from './pricing.js';
 import { antigravityHome } from '../recap.js';
@@ -697,7 +697,9 @@ export function createUsage(opts: UsageOptions): Usage {
       });
     }
     if (quota.rateLimits.length === 0) return undefined;
-    return replaceAgentLimits('claude', limitsFromRateLimits(quota.rateLimits, quota.at, opts.language()));
+    const guardadas = lastLimits.filter((w) => limitAgent(w) === 'claude');
+    const foto = limitsFromRateLimits(quota.rateLimits, quota.at, opts.language());
+    return replaceAgentLimits('claude', mergeSessionLimits(guardadas, foto, quota.at));
   }
 
   function noteAgyLimits(windows: UsageLimitWindow[]): UsageLimitWindow[] | undefined {

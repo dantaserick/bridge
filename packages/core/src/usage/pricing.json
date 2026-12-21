@@ -1,8 +1,43 @@
 {
-  "asOf": "2026-09-06",
+  "asOf": "2026-12-12",
   "source": "https://platform.claude.com/docs/en/about-claude/pricing",
-  "unit": "USD por milhao de tokens. cacheWrite e a escrita de cache de 5 minutos (1,25x input); cacheWrite1h e a de 1 hora (2x input); cacheRead e a leitura.",
+  "unit": "USD por milhao de tokens. cacheWrite e a escrita de cache de 5 minutos (1,25x input); cacheWrite1h e a de 1 hora (2x input); cacheRead e a leitura. claude-haiku-5-5 esta na faixa de prompt ate 100 mil tokens; acima disso a API cobra 5x e esta tabela subestima.",
   "models": {
+    "claude-fable-5-2": {
+      "input": 8,
+      "output": 40,
+      "cacheWrite": 10,
+      "cacheWrite1h": 16,
+      "cacheRead": 0.2
+    },
+    "claude-mythos-5-2": {
+      "input": 8,
+      "output": 40,
+      "cacheWrite": 10,
+      "cacheWrite1h": 16,
+      "cacheRead": 0.2
+    },
+    "claude-opus-5-5": {
+      "input": 4,
+      "output": 20,
+      "cacheWrite": 5,
+      "cacheWrite1h": 8,
+      "cacheRead": 0.2
+    },
+    "claude-sonnet-5-5": {
+      "input": 2,
+      "output": 10,
+      "cacheWrite": 2.5,
+      "cacheWrite1h": 4,
+      "cacheRead": 0.1
+    },
+    "claude-haiku-5-5": {
+      "input": 0.1,
+      "output": 0.5,
+      "cacheWrite": 0.125,
+      "cacheWrite1h": 0.2,
+      "cacheRead": 0.01
+    },
     "claude-fable-5-1": {
       "input": 10,
       "output": 50,

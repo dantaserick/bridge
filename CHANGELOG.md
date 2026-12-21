@@ -2,6 +2,14 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Single version at the root (`package.json`), mirrored across the packages. Entries from 0.1.0 to 0.9.0 **predate the first public commit** (see ADR-003): the dates are of verified delivery, not of a tag. From 0.9.0 onward, each version is a tag and a release.
 
+## [0.22.3] — 2026-12-21 — limits that don't bounce, Antigravity quota on time, new prices
+
+### Fixed
+
+- **Claude limit percentage dropping and coming back.** Every Claude Code session reports the last API response it received itself, so an idle session kept overwriting the newer number with an older one (a weekly bar going 62% → 47% → 62% within seconds). Within the same window the highest percentage now wins, a snapshot from a window that has already reset is ignored, and a window missing from a snapshot stays until it expires.
+- **Stale Antigravity quota.** The 5-minute quota read only ran while an `agy` session was open in Bridge; `agy -p` used outside Bridge spends the same quota, so the panel could be hours behind. It now runs whenever `agy` is installed and the usage panel has a client.
+- **Prices for the new models.** The embedded table was from 2026-09-06 and had no Fable 5.2, Mythos 5.2, Opus 5.5, Sonnet 5.5 or Haiku 5.5, which showed up without a cost. Table as of 2026-12-12. Haiku 5.5 uses the tier for prompts up to 100K tokens.
+
 ## [0.22.2] — 2026-11-30 — Antigravity next to Claude Code
 
 The big change since 0.18.2: Bridge now runs **two agents side by side**.

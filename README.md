@@ -104,7 +104,7 @@ Build, packaging and test details are in [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Status
 
-**0.22.2 — pre-release.** It is what the author uses every day, on his own
+**0.22.3 — pre-release.** It is what the author uses every day, on his own
 machine, and it works; but it is a recent public build, with no signed
 installer and no test suite run on other people's machines. Expect rough
 edges, and open an issue when you find one.

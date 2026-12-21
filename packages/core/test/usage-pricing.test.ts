@@ -49,6 +49,10 @@ describe('a tabela embutida', () => {
    */
   it('cobre os modelos em uso', () => {
     for (const model of [
+      'claude-fable-5-2',
+      'claude-opus-5-5',
+      'claude-sonnet-5-5',
+      'claude-haiku-5-5',
       'claude-fable-5-1',
       'claude-fable-5',
       'claude-opus-5',
@@ -64,6 +68,10 @@ describe('a tabela embutida', () => {
   it('o cacheRead fora do padrão do Fable 5.1 está registrado', () => {
     expect(priceFor(EMBEDDED_PRICING, 'claude-fable-5-1')?.cacheRead).toBe(0.25);
     expect(priceFor(EMBEDDED_PRICING, 'claude-fable-5')?.cacheRead).toBe(1);
+    // 12/12/2026: Fable 5.2 a 0,025× e Opus/Sonnet 5.5 a 0,05× do input.
+    expect(priceFor(EMBEDDED_PRICING, 'claude-fable-5-2')).toMatchObject({ input: 8, output: 40, cacheRead: 0.2 });
+    expect(priceFor(EMBEDDED_PRICING, 'claude-opus-5-5')).toMatchObject({ input: 4, output: 20, cacheRead: 0.2 });
+    expect(priceFor(EMBEDDED_PRICING, 'claude-sonnet-5-5')?.cacheRead).toBe(0.1);
   });
 });
 
